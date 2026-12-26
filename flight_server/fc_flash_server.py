@@ -538,7 +538,10 @@ async function startH264Stream(tier) {
       signal: ac.signal,
     });
     if (!r.ok || !r.body) {
-      camStats.textContent = "camera unavailable (" + r.status + ")";
+      if (camTimer) { clearInterval(camTimer); camTimer = null; }
+      camTitle.textContent = "camera (offline)";
+      camStats.textContent = "no USB camera detected — retrying...";
+      setTimeout(() => { if (camSec.open && mySession === camSession) startH264Stream(camTier); }, 2000);
       return;
     }
     camVid.play().catch(() => {});
@@ -550,10 +553,18 @@ async function startH264Stream(tier) {
       queue.push(value);
       pump();
     }
+    if (mySession === camSession && camSec.open) {
+      if (camTimer) { clearInterval(camTimer); camTimer = null; }
+      camTitle.textContent = "camera (offline)";
+      camStats.textContent = "camera disconnected — waiting for USB camera...";
+      setTimeout(() => { if (camSec.open && mySession === camSession) startH264Stream(camTier); }, 2000);
+    }
   } catch (e) {
     if (e.name !== "AbortError" && mySession === camSession) {
-      camStats.textContent = "stream interrupted, retrying...";
-      setTimeout(() => { if (camSec.open && mySession === camSession) startH264Stream(camTier); }, 1000);
+      if (camTimer) { clearInterval(camTimer); camTimer = null; }
+      camTitle.textContent = "camera (offline)";
+      camStats.textContent = "stream interrupted — retrying...";
+      setTimeout(() => { if (camSec.open && mySession === camSession) startH264Stream(camTier); }, 2000);
     }
   }
 }
@@ -628,6 +639,9 @@ async function pollStatus() {
     mockRunning = !!d.mock_running;
     mockBtn.textContent = mockRunning ? "stop mock fc" : "start mock fc";
     mockBtn.disabled = !!d.usb_fc && !mockRunning;
+    if (!camSec.open && d.camera) {
+      camTitle.textContent = d.camera.present ? "camera (ready)" : "camera (offline)";
+    }
     const v = d.voltage != null ? d.voltage.toFixed(2) + " V" : "-";
     st.innerHTML = `<div class="row"><span>fc: ${d.connected ? "connected" : "offline"}</span><span>mode: ${d.mode}</span><span>${d.armed ? "ARMED" : "disarmed"}</span><span>batt: ${v}</span><span>alt: ${d.alt_rel} m</span><span>gs: ${d.groundspeed} m/s</span><span>rev: ${d.git_rev}</span><span>guard: ${d.flash_guard}</span></div>`;
     const combined = []
