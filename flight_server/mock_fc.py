@@ -295,7 +295,7 @@ def main() -> None:
                 if armed:
                     base_mode |= mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED
                 mav.heartbeat_send(
-                    mavutil.mavlink.MAV_TYPE_VTOL_TAILSITTER_QUADROTOR,
+                    getattr(mavutil.mavlink, "MAV_TYPE_VTOL_TAILSITTER", 23),
                     mavutil.mavlink.MAV_AUTOPILOT_ARDUPILOTMEGA,
                     base_mode,
                     custom_mode,

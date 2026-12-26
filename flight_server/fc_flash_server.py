@@ -29,7 +29,7 @@ UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 def current_git_rev() -> str:
     try:
         out = subprocess.check_output(
-            ["git", "-C", str(REPO_DIR), "rev-parse", "--short", "HEAD"],
+            ["git", "-c", "safe.directory=*", "-C", str(REPO_DIR), "rev-parse", "--short", "HEAD"],
             stderr=subprocess.DEVNULL, timeout=2,
         )
         return out.decode("utf-8", "replace").strip() or "none"
