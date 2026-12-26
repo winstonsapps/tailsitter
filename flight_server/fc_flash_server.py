@@ -444,7 +444,12 @@ async function startH264Stream(tier) {
   await new Promise(res => ms.addEventListener("sourceopen", res, { once: true }));
   if (mySession !== camSession) return;
 
-  const mime = 'video/mp4; codecs="avc1.42E01E"';
+  const candidates = [
+    'video/mp4; codecs="avc1.42E028"',
+    'video/mp4; codecs="avc1.420028"',
+    'video/mp4; codecs="avc1.42E01F"',
+  ];
+  const mime = candidates.find(m => MediaSource.isTypeSupported(m)) || candidates[0];
   const sb = ms.addSourceBuffer(mime);
   sb.mode = "segments";
   const queue = [];
@@ -452,14 +457,23 @@ async function startH264Stream(tier) {
   function pump() {
     if (appending || !queue.length || sb.updating || ms.readyState !== "open") return;
     appending = true;
-    try { sb.appendBuffer(queue.shift()); } catch { appending = false; }
+    try {
+      sb.appendBuffer(queue.shift());
+    } catch (e) {
+      appending = false;
+      camStats.textContent = "mse append err: " + (e && e.message ? e.message : e);
+    }
   }
+  sb.addEventListener("error", () => {
+    camStats.textContent = "mse sourcebuffer error (" + mime + ")";
+  });
   sb.addEventListener("updateend", () => {
     appending = false;
     // Keep live edge tight (< 0.6 s lag) & trim old buffer
     if (camVid.buffered.length > 0) {
       const end = camVid.buffered.end(camVid.buffered.length - 1);
       const start = camVid.buffered.start(0);
+      if (camVid.paused) camVid.play().catch(() => {});
       if (camVid.currentTime < end - 0.65) camVid.currentTime = Math.max(start, end - 0.15);
       if (end - start > 15 && !sb.updating) {
         try { sb.remove(start, end - 5); } catch {}
