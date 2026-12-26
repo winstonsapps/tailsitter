@@ -1,47 +1,41 @@
 #!/usr/bin/env python3
 """
-Adaptive-compression USB UVC camera streamer for Raspberry Pi 4.
+Adaptive-bitrate H.264 fragmented-MP4 (fMP4 / MSE) streamer for Raspberry Pi 4.
 
-- Captures MJPEG frames from /dev/video0 (e.g. DJI Osmo Action 5 Pro in Webcam mode)
-  via ffmpeg `-c:v copy` (almost zero CPU when idle or passthrough).
-- Runs a Pi-side EWMA bandwidth controller that dynamically selects resolution,
-  JPEG quality, grayscale fallback, and target FPS across 7 tiers (from 1280x720@25fps
-  down to 160x90 grayscale ~2 KB/frame for extreme LTE drops).
-- Automatically pauses capture 6 s after the last client frame request so CPU stays ~0%
-  when the camera dropdown is closed.
+- Captures from /dev/video0 (e.g. DJI Osmo Action 5 Pro in Webcam mode).
+- Encodes low-latency H.264 Constrained Baseline (`avc1.42E01E`) via libx264
+  `ultrafast + zerolatency` (note: h264_v4l2m2m in FFmpeg 7.1 on Debian 13
+  deadlocks on bcm2835-codec, whereas libx264 ultrafast runs real-time up to
+  720p20 with 6-10x better compression than MJPEG).
+- Supports 6 adaptive bitrate tiers from 1280x720 @ 1200 kbps down to
+  240x135 @ 40 kbps (~5 KB/s for extreme LTE drops).
+- Cleanly manages exclusive access to /dev/video0 across tier switches and
+  stops ffmpeg immediately when the viewer disconnects (0% idle CPU).
 """
 
 from __future__ import annotations
 
-import io
 import os
 import subprocess
 import threading
 import time
 from pathlib import Path
-
-try:
-    from PIL import Image, ImageOps
-    HAS_PIL = True
-except Exception:
-    HAS_PIL = False
+from typing import Iterator
 
 VIDEO_DEV = os.environ.get("CAM_DEV", "/dev/video0")
 CAPTURE_W = int(os.environ.get("CAM_W", "1280"))
 CAPTURE_H = int(os.environ.get("CAM_H", "720"))
 CAPTURE_FPS = int(os.environ.get("CAM_FPS", "30"))
-IDLE_STOP_S = 6.0
 
-# 7-step adaptive compression ladder:
-# (tier_id, name, width, height, jpeg_quality, target_fps, grayscale, min_kbps_to_enter)
-TIERS = [
-    (0, "edge-gray", 160,  90, 15,  3, True,     0),
-    (1, "slow-3g",   240, 135, 22,  5, False,   65),
-    (2, "3g",        320, 180, 30,  8, False,  160),
-    (3, "slow-4g",   480, 270, 42, 12, False,  360),
-    (4, "fair-4g",   640, 360, 55, 15, False,  750),
-    (5, "4g",        960, 540, 65, 20, False, 1500),
-    (6, "hd-raw",   1280, 720, 85, 25, False, 3200),
+# 6-step H.264 adaptive bitrate ladder:
+# (tier_id, name, width, height, fps, bitrate_kbps, min_link_kbps)
+H264_TIERS = [
+    (0, "edge-40k",   240, 136,  8,   40,    0),
+    (1, "3g-80k",     320, 180, 12,   80,  110),
+    (2, "low-160k",   480, 270, 15,  160,  220),
+    (3, "mid-350k",   640, 360, 18,  350,  460),
+    (4, "4g-700k",    854, 480, 20,  700,  900),
+    (5, "hd-1200k",  1280, 720, 20, 1200, 1550),
 ]
 
 
@@ -49,237 +43,133 @@ class AdaptiveCamera:
     def __init__(self, dev: str = VIDEO_DEV):
         self.dev = dev
         self.lock = threading.Lock()
-        self.latest_raw: bytes | None = None
-        self.latest_seq: int = 0
-        self.latest_ts: float = 0.0
-        self.last_client_ts: float = 0.0
         self.proc: subprocess.Popen | None = None
-        self.running = False
+        self.gen: int = 0
+        self.active_tier: int = 3
         self.last_error: str = ""
-
-        # Pi-side adaptive bitrate controller state
-        self.bw_kbps: float = 2000.0
-        self.tier_idx: int = 4  # start mid-tier (640x360) and adapt rapidly
-        self.last_tier_up: float = 0.0
-        self.manual_tier: int | None = None  # None = auto
 
     def device_present(self) -> bool:
         return Path(self.dev).exists()
 
-    def ensure_started(self) -> None:
-        self.last_client_ts = time.time()
-        with self.lock:
-            if self.running:
-                return
-            if not self.device_present():
-                self.last_error = f"{self.dev} not connected"
-                return
-            self.running = True
-            self.last_error = ""
-            threading.Thread(target=self._capture_loop, daemon=True).start()
-
-    def _stop_proc(self) -> None:
+    def _kill_locked(self) -> None:
         p = self.proc
         self.proc = None
         if p is not None and p.poll() is None:
             p.terminate()
             try:
-                p.wait(timeout=2)
+                p.wait(timeout=1.5)
             except Exception:
                 p.kill()
+                try:
+                    p.wait(timeout=1.0)
+                except Exception:
+                    pass
 
-    def _capture_loop(self) -> None:
+    def stop(self) -> None:
+        with self.lock:
+            self.gen += 1
+            self._kill_locked()
+
+    def tier_info(self, tier_idx: int) -> dict:
+        idx = max(0, min(len(H264_TIERS) - 1, tier_idx))
+        tid, name, w, h, fps, kbps, min_link = H264_TIERS[idx]
+        return {
+            "tier": tid,
+            "name": name,
+            "width": w,
+            "height": h,
+            "res": f"{w}x{h}",
+            "fps": fps,
+            "kbps": kbps,
+            "min_link_kbps": min_link,
+        }
+
+    def stream_fmp4(self, tier_idx: int) -> Iterator[bytes]:
+        if not self.device_present():
+            with self.lock:
+                self.last_error = f"{self.dev} not connected"
+            return
+
+        info = self.tier_info(tier_idx)
+        w, h, fps, kbps = info["width"], info["height"], info["fps"], info["kbps"]
+        gop = max(4, fps // 2)  # keyframe every ~0.5 s for low latency & fast switches
+
         cmd = [
             "ffmpeg",
             "-hide_banner",
             "-loglevel", "error",
+            "-fflags", "nobuffer",
+            "-flags", "low_delay",
             "-f", "v4l2",
             "-input_format", "mjpeg",
             "-video_size", f"{CAPTURE_W}x{CAPTURE_H}",
             "-framerate", str(CAPTURE_FPS),
             "-i", self.dev,
-            "-c:v", "copy",
-            "-f", "mjpeg",
+            "-an",
+            "-vf", f"scale={w}:{h},format=yuv420p",
+            "-r", str(fps),
+            "-c:v", "libx264",
+            "-preset", "ultrafast",
+            "-tune", "zerolatency",
+            "-profile:v", "baseline",
+            "-level:v", "3.0",
+            "-b:v", f"{kbps}k",
+            "-maxrate", f"{int(kbps * 1.2)}k",
+            "-bufsize", f"{kbps}k",
+            "-g", str(gop),
+            "-keyint_min", str(gop),
+            "-sc_threshold", "0",
+            "-movflags", "frag_keyframe+empty_moov+default_base_moof",
+            "-flush_packets", "1",
+            "-f", "mp4",
             "pipe:1",
         ]
-        try:
-            self.proc = subprocess.Popen(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                bufsize=0,
-            )
-        except Exception as e:
-            with self.lock:
-                self.last_error = f"ffmpeg launch failed: {e}"
-                self.running = False
-            return
 
-        buf = bytearray()
-        SOI = b"\xff\xd8"
-        EOI = b"\xff\xd9"
-        try:
-            assert self.proc.stdout is not None
-            while True:
-                if time.time() - self.last_client_ts > IDLE_STOP_S:
-                    break
-                chunk = self.proc.stdout.read(32768)
-                if not chunk:
-                    err = ""
-                    if self.proc.stderr:
-                        try:
-                            err = self.proc.stderr.read().decode("utf-8", "replace").strip()
-                        except Exception:
-                            pass
-                    if err:
-                        with self.lock:
-                            self.last_error = err[:240]
-                    break
-                buf.extend(chunk)
-                # Extract the newest complete JPEG frame(s)
-                while True:
-                    start = buf.find(SOI)
-                    if start < 0:
-                        if len(buf) > 4:
-                            del buf[:-2]
-                        break
-                    if start > 0:
-                        del buf[:start]
-                    end = buf.find(EOI, 2)
-                    if end < 0:
-                        if len(buf) > 2 * 1024 * 1024:
-                            buf.clear()
-                        break
-                    frame = bytes(buf[: end + 2])
-                    del buf[: end + 2]
-                    with self.lock:
-                        self.latest_raw = frame
-                        self.latest_seq += 1
-                        self.latest_ts = time.time()
-                        self.last_error = ""
-        finally:
-            self._stop_proc()
-            with self.lock:
-                self.running = False
-
-    def _update_bandwidth(self, last_bytes: int | None, rx_ms: float | None) -> None:
-        if not last_bytes or not rx_ms or rx_ms <= 0:
-            return
-        # Instantaneous throughput in kilobits per second (kbps)
-        inst_kbps = (last_bytes * 8.0) / rx_ms  # bytes*8 / ms == kbps
-        now = time.time()
         with self.lock:
-            # Fast drop (alpha=0.55) on congestion, smoother ramp-up (alpha=0.25)
-            alpha = 0.55 if inst_kbps < self.bw_kbps else 0.25
-            self.bw_kbps = (1.0 - alpha) * self.bw_kbps + alpha * inst_kbps
-
-            if self.manual_tier is not None:
-                self.tier_idx = max(0, min(len(TIERS) - 1, self.manual_tier))
+            self.gen += 1
+            my_gen = self.gen
+            self._kill_locked()
+            time.sleep(0.08)  # let v4l2 release /dev/video0 cleanly
+            self.active_tier = info["tier"]
+            self.last_error = ""
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    bufsize=0,
+                )
+            except Exception as e:
+                self.last_error = f"ffmpeg failed: {e}"
                 return
+            self.proc = proc
 
-            # Pick target tier with hysteresis so it doesn't oscillate
-            desired = 0
-            for idx, *_rest, min_kbps in TIERS:
-                if self.bw_kbps >= min_kbps:
-                    desired = idx
-
-            if desired < self.tier_idx:
-                # Step down immediately on throttling!
-                self.tier_idx = desired
-            elif desired > self.tier_idx and (now - self.last_tier_up) >= 1.5:
-                # Step up one tier at a time with 1.5 s hold
-                self.tier_idx += 1
-                self.last_tier_up = now
-
-    def set_mode(self, mode: str) -> None:
-        with self.lock:
-            if mode == "auto":
-                self.manual_tier = None
-            else:
-                try:
-                    t = int(mode)
-                    self.manual_tier = max(0, min(len(TIERS) - 1, t))
-                    self.tier_idx = self.manual_tier
-                except ValueError:
-                    self.manual_tier = None
-
-    def get_adapted_frame(
-        self,
-        last_bytes: int | None = None,
-        rx_ms: float | None = None,
-        override_tier: int | None = None,
-    ) -> tuple[bytes | None, dict]:
-        self.ensure_started()
-        self._update_bandwidth(last_bytes, rx_ms)
-
-        # Wait briefly on cold start for first frame
-        deadline = time.time() + 2.5
-        raw = None
-        while time.time() < deadline:
+        try:
+            assert proc.stdout is not None
+            while True:
+                chunk = proc.stdout.read(8192)
+                if not chunk:
+                    break
+                yield chunk
+        finally:
             with self.lock:
-                raw = self.latest_raw
-                err = self.last_error
-            if raw is not None or err:
-                break
-            time.sleep(0.03)
-
-        with self.lock:
-            tier_idx = self.tier_idx if override_tier is None else max(0, min(len(TIERS) - 1, override_tier))
-            bw_kbps = round(self.bw_kbps, 1)
-            err = self.last_error
-            mode = "auto" if self.manual_tier is None else f"t{self.manual_tier}"
-
-        tid, name, w, h, q, fps, gray, _ = TIERS[tier_idx]
-        if raw is None:
-            return None, {"error": err or "waiting for camera frame...", "tier": tid, "bw_kbps": bw_kbps}
-
-        t0 = time.monotonic()
-        # Tier 6 (hd-raw) or no PIL -> zero-copy passthrough of camera's native MJPG
-        if tid == 6 or not HAS_PIL:
-            out = raw
-        else:
-            with Image.open(io.BytesIO(raw)) as im:
-                im.draft("RGB", (w, h))  # libjpeg-turbo fast DCT downscale!
-                if gray:
-                    im = ImageOps.grayscale(im)
-                else:
-                    im = im.convert("RGB")
-                if im.size != (w, h):
-                    im = im.resize((w, h), Image.Resampling.BILINEAR)
-                buf = io.BytesIO()
-                im.save(buf, format="JPEG", quality=q, optimize=False)
-                out = buf.getvalue()
-        enc_ms = round((time.monotonic() - t0) * 1000.0, 1)
-
-        meta = {
-            "tier": tid,
-            "tier_name": name,
-            "res": f"{w}x{h}",
-            "quality": q,
-            "target_fps": fps,
-            "gray": gray,
-            "bytes": len(out),
-            "raw_bytes": len(raw),
-            "encode_ms": enc_ms,
-            "bw_kbps": bw_kbps,
-            "mode": mode,
-        }
-        return out, meta
+                if self.gen == my_gen:
+                    self._kill_locked()
+                elif proc.poll() is None:
+                    proc.terminate()
 
     def status(self) -> dict:
         with self.lock:
-            tid, name, w, h, q, fps, gray, _ = TIERS[self.tier_idx]
+            info = self.tier_info(self.active_tier)
             return {
                 "device": self.dev,
                 "present": self.device_present(),
-                "streaming": self.running,
-                "has_pil": HAS_PIL,
-                "tier": tid,
-                "tier_name": name,
-                "res": f"{w}x{h}",
-                "quality": q,
-                "target_fps": fps,
-                "bw_kbps": round(self.bw_kbps, 1),
-                "mode": "auto" if self.manual_tier is None else f"t{self.manual_tier}",
+                "streaming": self.proc is not None and self.proc.poll() is None,
+                "codec": "h264-fmp4",
+                "tier": info["tier"],
+                "tier_name": info["name"],
+                "res": info["res"],
+                "fps": info["fps"],
+                "kbps": info["kbps"],
                 "error": self.last_error,
             }

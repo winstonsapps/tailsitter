@@ -260,7 +260,7 @@ INDEX_HTML = """<!doctype html>
   a:hover, button:hover { background: #000000; color: #ffffff; }
   button:disabled { opacity: 0.35; cursor: not-allowed; }
   button:disabled:hover { background: #ffffff; color: #000000; }
-  #camImg { display: block; width: 100%; max-width: 960px; background: #000000; border-bottom: 1px solid #000000; margin-top: 6px; image-rendering: auto; }
+  #camVid { display: block; width: 100%; max-width: 960px; background: #000000; border-bottom: 1px solid #000000; margin-top: 6px; }
   .box, details { border-left: 1px solid #000000; border-bottom: 1px solid #000000; padding: 8px 12px; margin-bottom: 12px; }
   summary { cursor: pointer; list-style: none; display: flex; justify-content: space-between; align-items: center; user-select: none; }
   summary::-webkit-details-marker { display: none; }
@@ -280,21 +280,20 @@ INDEX_HTML = """<!doctype html>
   <div class="box" id="st">connecting...</div>
 
   <details id="camSec">
-    <summary><span id="camTitle">camera</span></summary>
+    <summary><span id="camTitle">camera (h.264)</span></summary>
     <div class="bar">
       <select id="camMode" onchange="setCamMode(this.value)">
-        <option value="auto">mode: auto (adaptive)</option>
-        <option value="6">T6: 1280x720 raw</option>
-        <option value="5">T5: 960x540 q65</option>
-        <option value="4">T4: 640x360 q55</option>
-        <option value="3">T3: 480x270 q42</option>
-        <option value="2">T2: 320x180 q30</option>
-        <option value="1">T1: 240x135 q22</option>
-        <option value="0">T0: 160x90 gray q15</option>
+        <option value="auto">mode: auto (adaptive h.264)</option>
+        <option value="5">T5: 1280x720 @ 1200k</option>
+        <option value="4">T4: 854x480 @ 700k</option>
+        <option value="3">T3: 640x360 @ 350k</option>
+        <option value="2">T2: 480x270 @ 160k</option>
+        <option value="1">T1: 320x180 @ 80k</option>
+        <option value="0">T0: 240x136 @ 40k</option>
       </select>
-      <span id="camStats">open dropdown to start adaptive stream</span>
+      <span id="camStats">open dropdown to start h.264 stream</span>
     </div>
-    <img id="camImg" alt="camera stream" style="display:none">
+    <video id="camVid" autoplay muted playsinline style="display:none"></video>
   </details>
 
   <details open id="ctrlSec">
@@ -340,80 +339,164 @@ const qEl = document.getElementById("q");
 const camSec = document.getElementById("camSec");
 const camTitle = document.getElementById("camTitle");
 const camStats = document.getElementById("camStats");
-const camImg = document.getElementById("camImg");
+const camVid = document.getElementById("camVid");
 let allParams = {};
-let camActive = false;
-let camLastBytes = 0;
-let camLastRxMs = 0;
-let camObjUrl = null;
-let camFpsEma = 0;
-let camPrevTs = 0;
 
-async function setCamMode(mode) {
-  await fetch("/camera/mode?mode=" + encodeURIComponent(mode), { method: "POST" });
+const CAM_TIERS = [
+  { id: 0, name: "edge-40k",  res: "240x136",  fps: 8,  kbps: 40,   minLink: 0 },
+  { id: 1, name: "3g-80k",    res: "320x180",  fps: 12, kbps: 80,   minLink: 115 },
+  { id: 2, name: "low-160k",  res: "480x270",  fps: 15, kbps: 160,  minLink: 230 },
+  { id: 3, name: "mid-350k",  res: "640x360",  fps: 18, kbps: 350,  minLink: 480 },
+  { id: 4, name: "4g-700k",   res: "854x480",  fps: 20, kbps: 700,  minLink: 920 },
+  { id: 5, name: "hd-1200k",  res: "1280x720", fps: 20, kbps: 1200, minLink: 1550 },
+];
+let camMode = "auto";
+let camTier = 3;
+let camAbort = null;
+let camSession = 0;
+let camTimer = null;
+
+function setCamMode(mode) {
+  camMode = mode;
+  if (mode !== "auto") camTier = parseInt(mode, 10);
+  if (camSec.open) startH264Stream(camTier);
 }
 
-async function camLoop() {
-  if (!camActive) return;
-  const t0 = performance.now();
+function stopH264Stream() {
+  camSession++;
+  if (camTimer) { clearInterval(camTimer); camTimer = null; }
+  if (camAbort) { camAbort.abort(); camAbort = null; }
+  camVid.pause();
+  camVid.removeAttribute("src");
+  camVid.load();
+  camVid.style.display = "none";
+  camTitle.textContent = "camera (h.264)";
+  fetch("/camera/stop", { method: "POST" }).catch(() => {});
+}
+
+async function startH264Stream(tier) {
+  const mySession = ++camSession;
+  if (camTimer) { clearInterval(camTimer); camTimer = null; }
+  if (camAbort) { camAbort.abort(); camAbort = null; }
+  if (!window.MediaSource) {
+    camStats.textContent = "browser does not support MediaSource H.264";
+    return;
+  }
+
+  camTier = Math.max(0, Math.min(CAM_TIERS.length - 1, tier));
+  const tinfo = CAM_TIERS[camTier];
+  camStats.textContent = `starting T${tinfo.id} ${tinfo.name} (${tinfo.res} @ ${tinfo.kbps} kbps)...`;
+  camTitle.textContent = `camera (T${tinfo.id} ${tinfo.name} | ${tinfo.res})`;
+
+  const ms = new MediaSource();
+  camVid.src = URL.createObjectURL(ms);
+  camVid.style.display = "block";
+
+  await new Promise(res => ms.addEventListener("sourceopen", res, { once: true }));
+  if (mySession !== camSession) return;
+
+  const mime = 'video/mp4; codecs="avc1.42E01E"';
+  const sb = ms.addSourceBuffer(mime);
+  sb.mode = "segments";
+  const queue = [];
+  let appending = false;
+  function pump() {
+    if (appending || !queue.length || sb.updating || ms.readyState !== "open") return;
+    appending = true;
+    try { sb.appendBuffer(queue.shift()); } catch { appending = false; }
+  }
+  sb.addEventListener("updateend", () => {
+    appending = false;
+    // Keep live edge tight (< 0.6 s lag) & trim old buffer
+    if (camVid.buffered.length > 0) {
+      const end = camVid.buffered.end(camVid.buffered.length - 1);
+      const start = camVid.buffered.start(0);
+      if (camVid.currentTime < end - 0.65) camVid.currentTime = Math.max(start, end - 0.15);
+      if (end - start > 15 && !sb.updating) {
+        try { sb.remove(start, end - 5); } catch {}
+      }
+    }
+    pump();
+  });
+
+  let bytesWin = 0;
+  let lastTick = performance.now();
+  let lowStreak = 0;
+  let highStreak = 0;
+  let lastPlayTime = 0;
+  let stallStreak = 0;
+
+  camTimer = setInterval(() => {
+    if (mySession !== camSession) return;
+    const now = performance.now();
+    const dt = Math.max(0.2, (now - lastTick) / 1000);
+    const rxKbps = (bytesWin * 8) / (dt * 1000);
+    bytesWin = 0;
+    lastTick = now;
+
+    const lag = camVid.buffered.length > 0
+      ? Math.max(0, camVid.buffered.end(camVid.buffered.length - 1) - camVid.currentTime)
+      : 0;
+    const stalled = (camVid.currentTime === lastPlayTime && camVid.readyState < 3);
+    lastPlayTime = camVid.currentTime;
+    if (stalled || rxKbps < tinfo.kbps * 0.68) { lowStreak++; highStreak = 0; }
+    else { lowStreak = 0; }
+    if (stalled) stallStreak++; else stallStreak = 0;
+    if (!stalled && rxKbps >= tinfo.kbps * 0.88 && lag < 0.5) highStreak++;
+    else highStreak = 0;
+
+    camTitle.textContent = `camera (T${tinfo.id} ${tinfo.name} | ${tinfo.res} | ${rxKbps.toFixed(0)} kbps)`;
+    camStats.textContent = `H.264 T${tinfo.id} ${tinfo.name} | ${tinfo.res} @ ${tinfo.fps} fps | target ${tinfo.kbps}k | rx ${rxKbps.toFixed(0)} kbps | buf ${lag.toFixed(2)}s`;
+
+    if (camMode === "auto") {
+      // Step down immediately on throttling/stalls
+      if ((lowStreak >= 2 || stallStreak >= 2) && camTier > 0) {
+        let nextTier = camTier - 1;
+        for (let i = camTier - 1; i >= 0; i--) {
+          if (rxKbps >= CAM_TIERS[i].kbps * 0.85) { nextTier = i; break; }
+          nextTier = i;
+        }
+        startH264Stream(nextTier);
+      } else if (highStreak >= 6 && camTier < CAM_TIERS.length - 1) {
+        // Probe next tier up when link is completely smooth for ~6s
+        startH264Stream(camTier + 1);
+      }
+    }
+  }, 1000);
+
+  const ac = new AbortController();
+  camAbort = ac;
   try {
-    const qs = camLastBytes > 0 && camLastRxMs > 0
-      ? `?last_bytes=${camLastBytes}&rx_ms=${camLastRxMs.toFixed(1)}&_=${Date.now()}`
-      : `?_=${Date.now()}`;
-    const r = await fetch("/camera/frame" + qs, { cache: "no-store" });
-    if (!r.ok) {
-      const err = await r.text();
-      camStats.textContent = "camera unavailable: " + err.slice(0, 120);
-      setTimeout(camLoop, 1000);
+    const r = await fetch(`/camera/h264?tier=${camTier}&_=${Date.now()}`, {
+      cache: "no-store",
+      signal: ac.signal,
+    });
+    if (!r.ok || !r.body) {
+      camStats.textContent = "camera unavailable (" + r.status + ")";
       return;
     }
-    const blob = await r.blob();
-    const t1 = performance.now();
-    const rxMs = Math.max(1, t1 - t0);
-    camLastBytes = blob.size;
-    camLastRxMs = rxMs;
-
-    if (camObjUrl) URL.revokeObjectURL(camObjUrl);
-    camObjUrl = URL.createObjectURL(blob);
-    camImg.src = camObjUrl;
-    camImg.style.display = "block";
-
-    const now = performance.now();
-    if (camPrevTs > 0) {
-      const instFps = 1000 / Math.max(1, now - camPrevTs);
-      camFpsEma = camFpsEma ? (0.75 * camFpsEma + 0.25 * instFps) : instFps;
+    camVid.play().catch(() => {});
+    const reader = r.body.getReader();
+    while (mySession === camSession) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      bytesWin += value.byteLength;
+      queue.push(value);
+      pump();
     }
-    camPrevTs = now;
-
-    const tier = r.headers.get("X-Cam-Tier") || "-";
-    const tname = r.headers.get("X-Cam-Tier-Name") || "";
-    const res = r.headers.get("X-Cam-Res") || "-";
-    const q = r.headers.get("X-Cam-Q") || "-";
-    const targetFps = parseFloat(r.headers.get("X-Cam-Fps") || "15");
-    const encMs = r.headers.get("X-Cam-Encode-Ms") || "-";
-    const bwKbps = r.headers.get("X-Cam-Bw-Kbps") || "-";
-    const rawBytes = parseInt(r.headers.get("X-Cam-Raw-Bytes") || "0", 10);
-    const ratio = rawBytes > 0 ? (rawBytes / Math.max(1, blob.size)).toFixed(1) + "x" : "-";
-
-    camTitle.textContent = `camera (T${tier} ${tname} | ${res} | ${camFpsEma.toFixed(1)} fps | ${bwKbps} kbps)`;
-    camStats.textContent = `T${tier} ${tname} | ${res} q${q} | ${(blob.size/1024).toFixed(1)} KB (${ratio}) | ${camFpsEma.toFixed(1)} fps | bw: ${bwKbps} kbps | pi enc: ${encMs} ms`;
-
-    const minFrameMs = 1000 / Math.max(1, targetFps);
-    const waitMs = Math.max(0, minFrameMs - rxMs);
-    if (camActive) setTimeout(camLoop, waitMs);
   } catch (e) {
-    camStats.textContent = "stream paused / reconnecting...";
-    if (camActive) setTimeout(camLoop, 800);
+    if (e.name !== "AbortError" && mySession === camSession) {
+      camStats.textContent = "stream interrupted, retrying...";
+      setTimeout(() => { if (camSec.open && mySession === camSession) startH264Stream(camTier); }, 1000);
+    }
   }
 }
 
 camSec.addEventListener("toggle", () => {
-  camActive = camSec.open;
-  if (camActive) {
-    camPrevTs = 0;
-    camLoop();
+  if (camSec.open) {
+    startH264Stream(camMode === "auto" ? camTier : parseInt(camMode, 10));
   } else {
-    camTitle.textContent = "camera";
+    stopH264Stream();
   }
 });
 
@@ -528,29 +611,23 @@ class Handler(BaseHTTPRequestHandler):
             with FC.lock:
                 self._json(200, dict(FC.params))
             return
-        if p == "/camera/frame":
-            qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
-            last_bytes = int(qs["last_bytes"][0]) if "last_bytes" in qs else None
-            rx_ms = float(qs["rx_ms"][0]) if "rx_ms" in qs else None
-            data, meta = CAM.get_adapted_frame(last_bytes=last_bytes, rx_ms=rx_ms)
-            if data is None:
-                self._json(503, {"ok": False, **meta})
+        if p == "/camera/h264":
+            if not CAM.device_present():
+                self._json(503, {"ok": False, "error": f"{CAM.dev} not connected"})
                 return
+            qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            tier = int(qs.get("tier", ["3"])[0])
             self.send_response(200)
-            self.send_header("Content-Type", "image/jpeg")
+            self.send_header("Content-Type", "video/mp4")
             self.send_header("Cache-Control", "no-store")
-            self.send_header("Content-Length", str(len(data)))
-            self.send_header("X-Cam-Tier", str(meta["tier"]))
-            self.send_header("X-Cam-Tier-Name", str(meta["tier_name"]))
-            self.send_header("X-Cam-Res", str(meta["res"]))
-            self.send_header("X-Cam-Q", str(meta["quality"]))
-            self.send_header("X-Cam-Fps", str(meta["target_fps"]))
-            self.send_header("X-Cam-Encode-Ms", str(meta["encode_ms"]))
-            self.send_header("X-Cam-Bw-Kbps", str(meta["bw_kbps"]))
-            self.send_header("X-Cam-Raw-Bytes", str(meta["raw_bytes"]))
-            self.send_header("X-Cam-Mode", str(meta["mode"]))
+            self.send_header("Connection", "close")
             self.end_headers()
-            self.wfile.write(data)
+            try:
+                for chunk in CAM.stream_fmp4(tier):
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
             return
         if p == "/params.param":
             with FC.lock:
@@ -583,11 +660,9 @@ class Handler(BaseHTTPRequestHandler):
             ok, code, msg = FC.stop_mock()
             self._json(code, {"ok": ok, "message": msg})
             return
-        if p == "/camera/mode":
-            qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
-            mode = qs.get("mode", ["auto"])[0]
-            CAM.set_mode(mode)
-            self._json(200, {"ok": True, "camera": CAM.status()})
+        if p == "/camera/stop":
+            CAM.stop()
+            self._json(200, {"ok": True})
             return
         if p != "/flash":
             self.send_error(404, "Not found")
