@@ -9,7 +9,8 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-PI_USER="${SUDO_USER:-pi}"
+PI_USER="${SUDO_USER:-$(awk -F: '$3>=1000 && $3<60000 {print $1; exit}' /etc/passwd || true)}"
+PI_USER="${PI_USER:-root}"
 # Detect git repo root containing this script (defaults to /opt/tailsitter-software)
 REPO_DIR="$(git -C "$SCRIPT_DIR" rev-parse --show-toplevel 2>/dev/null || echo /opt/tailsitter-software)"
 
