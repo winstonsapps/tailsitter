@@ -159,7 +159,8 @@ class AdaptiveCamera:
             kbps = estimate_kbps(w, h, fps)
 
         cap_w, cap_h = (1920, 1080) if w > 1280 else (CAPTURE_W, CAPTURE_H)
-        gop = max(2, fps // 2)  # keyframe every ~0.5 s
+        cap_fps = 25 if fps <= 25 else 30
+        gop = max(4, fps)  # 1s GOP for better P-frame compression; frag_every_frame flushes every frame immediately!
 
         cmd = [
             "ffmpeg",
@@ -167,26 +168,29 @@ class AdaptiveCamera:
             "-loglevel", "error",
             "-fflags", "nobuffer",
             "-flags", "low_delay",
+            "-probesize", "32768",
+            "-analyzeduration", "0",
             "-f", "v4l2",
             "-input_format", "mjpeg",
             "-video_size", f"{cap_w}x{cap_h}",
-            "-framerate", str(CAPTURE_FPS),
+            "-framerate", str(cap_fps),
             "-i", self.dev,
             "-an",
-            "-vf", f"scale={w}:{h},format=yuv420p",
+            "-vf", f"scale={w}:{h}:flags=fast_bilinear,format=yuv420p",
             "-r", str(fps),
             "-c:v", "libx264",
             "-preset", "ultrafast",
             "-tune", "zerolatency",
             "-profile:v", "baseline",
             "-level:v", "4.0",
+            "-threads", "4",
             "-b:v", f"{kbps}k",
             "-maxrate", f"{int(kbps * 1.2)}k",
             "-bufsize", f"{kbps}k",
             "-g", str(gop),
             "-keyint_min", str(gop),
             "-sc_threshold", "0",
-            "-movflags", "frag_keyframe+empty_moov+default_base_moof",
+            "-movflags", "frag_every_frame+empty_moov+default_base_moof",
             "-flush_packets", "1",
             "-f", "mp4",
             "pipe:1",
@@ -216,8 +220,10 @@ class AdaptiveCamera:
 
         try:
             assert proc.stdout is not None
+            fd = proc.stdout.fileno()
             while True:
-                chunk = proc.stdout.read(8192)
+                # Unbuffered os.read returns immediately on every flushed frame (no 8KB fill delay!)
+                chunk = os.read(fd, 4096)
                 if not chunk:
                     break
                 yield chunk

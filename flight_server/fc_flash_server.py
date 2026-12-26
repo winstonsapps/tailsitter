@@ -474,9 +474,9 @@ async function startH264Stream(tier) {
       const end = camVid.buffered.end(camVid.buffered.length - 1);
       const start = camVid.buffered.start(0);
       if (camVid.paused) camVid.play().catch(() => {});
-      if (camVid.currentTime < end - 0.65) camVid.currentTime = Math.max(start, end - 0.15);
-      if (end - start > 15 && !sb.updating) {
-        try { sb.remove(start, end - 5); } catch {}
+      if (camVid.currentTime < end - 0.25) camVid.currentTime = Math.max(start, end - 0.04);
+      if (end - start > 10 && !sb.updating) {
+        try { sb.remove(start, end - 3); } catch {}
       }
     }
     pump();
