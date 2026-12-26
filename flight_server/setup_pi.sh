@@ -38,11 +38,12 @@ mkdir -p /etc/mavlink-router /opt/fc-flash-server /var/lib/fc-flash-server/uploa
 cp "$SCRIPT_DIR/mavlink-router.conf" /etc/mavlink-router/main.conf
 
 echo "=== 4. Installing fc-flash-server (:8085), lte-watchdog & self-updater ==="
-cp "$SCRIPT_DIR/apj_uploader.py" "$SCRIPT_DIR/fc_flash_server.py" /opt/fc-flash-server/
-chmod +x /opt/fc-flash-server/apj_uploader.py /opt/fc-flash-server/fc_flash_server.py
+cp "$SCRIPT_DIR/apj_uploader.py" "$SCRIPT_DIR/fc_flash_server.py" "$SCRIPT_DIR/mock_fc.py" /opt/fc-flash-server/
+chmod +x /opt/fc-flash-server/apj_uploader.py /opt/fc-flash-server/fc_flash_server.py /opt/fc-flash-server/mock_fc.py
 cp "$SCRIPT_DIR/lte-watchdog.sh" /usr/local/bin/lte-watchdog.sh
 cp "$SCRIPT_DIR/update_pi.sh" /usr/local/bin/update-tailsitter-pi.sh
-chmod +x /usr/local/bin/lte-watchdog.sh /usr/local/bin/update-tailsitter-pi.sh
+cp "$SCRIPT_DIR/start-mavlink-router.sh" /usr/local/bin/start-mavlink-router.sh
+chmod +x /usr/local/bin/lte-watchdog.sh /usr/local/bin/update-tailsitter-pi.sh /usr/local/bin/start-mavlink-router.sh
 printf "REPO_DIR=%s\n" "$REPO_DIR" > /etc/default/tailsitter-pi
 chown -R "$PI_USER:$PI_USER" /opt/fc-flash-server /var/lib/fc-flash-server
 usermod -aG dialout "$PI_USER"
@@ -53,7 +54,11 @@ $PI_USER ALL=(root) NOPASSWD: /usr/bin/systemctl stop mavlink-router.service, /u
 EOF
 chmod 0440 /etc/sudoers.d/fc-flash-server
 
-MAVLINK_ROUTER_BIN="$(command -v mavlink-routerd || echo /usr/bin/mavlink-routerd)"
+# Auto-restart mavlink-router when a USB flight controller (/dev/ttyACM0) is plugged in
+cat > /etc/udev/rules.d/99-tailsitter-fc.rules <<EOF
+ACTION=="add", SUBSYSTEM=="tty", KERNEL=="ttyACM0", TAG+="systemd", ENV{SYSTEMD_WANTS}="mavlink-router.service", RUN+="/usr/bin/systemctl restart mavlink-router.service"
+EOF
+udevadm control --reload-rules 2>/dev/null || true
 
 cat > /etc/systemd/system/mavlink-router.service <<EOF
 [Unit]
@@ -62,7 +67,7 @@ After=network-online.target tailscaled.service
 
 [Service]
 Type=simple
-ExecStart=$MAVLINK_ROUTER_BIN -c /etc/mavlink-router/main.conf
+ExecStart=/usr/local/bin/start-mavlink-router.sh
 Restart=always
 RestartSec=2
 
