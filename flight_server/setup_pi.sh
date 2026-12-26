@@ -28,7 +28,7 @@ if [ "${SKIP_APT:-0}" != "1" ]; then
   if ! command -v mavlink-routerd >/dev/null 2>&1; then
     rm -rf /tmp/mavlink-router
     git clone --depth 1 --recurse-submodules https://github.com/mavlink-router/mavlink-router.git /tmp/mavlink-router
-    (cd /tmp/mavlink-router && meson setup build . --prefix=/usr --buildtype=release && ninja -C build && ninja -C build install)
+    (cd /tmp/mavlink-router && meson setup build . --prefix=/usr --buildtype=release -Dsystemdsystemunitdir= && ninja -C build && ninja -C build install)
     rm -rf /tmp/mavlink-router
   fi
 fi
