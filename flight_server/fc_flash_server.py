@@ -16,6 +16,7 @@ from pathlib import Path
 
 from pymavlink import mavutil
 from apj_uploader import flash_apj, load_apj
+from camera_adaptive import AdaptiveCamera
 
 HOST = os.environ.get("FLASH_HOST", "0.0.0.0")
 PORT = int(os.environ.get("FLASH_PORT", "8085"))
@@ -233,12 +234,14 @@ class FCState:
                 "flash_guard": reason,
                 "mock_running": self.mock_running(),
                 "usb_fc": Path("/dev/ttyACM0").exists(),
+                "camera": CAM.status(),
                 "git_rev": current_git_rev(),
                 "flash_log": list(self.flash_log[-60:]),
                 "update_log": upd_log,
             }
 
 
+CAM = AdaptiveCamera()
 FC = FCState()
 
 INDEX_HTML = """<!doctype html>
@@ -252,11 +255,12 @@ INDEX_HTML = """<!doctype html>
   body { margin: 0; padding: 16px; background: #ffffff; color: #000000; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.85rem; }
   .wrap { max-width: 1080px; margin: 0 auto; }
   .bar { display: flex; gap: 12px; padding: 8px 0 4px; flex-wrap: wrap; align-items: center; }
-  a, button, input[type=text] { background: #ffffff; color: #000000; border: none; border-top: 1px solid #000000; border-bottom: 1px solid #000000; padding: 4px 10px; font: inherit; text-decoration: none; cursor: pointer; }
+  a, button, select, input[type=text] { background: #ffffff; color: #000000; border: none; border-top: 1px solid #000000; border-bottom: 1px solid #000000; padding: 4px 10px; font: inherit; text-decoration: none; cursor: pointer; }
   input[type=text] { cursor: text; min-width: 220px; }
   a:hover, button:hover { background: #000000; color: #ffffff; }
   button:disabled { opacity: 0.35; cursor: not-allowed; }
   button:disabled:hover { background: #ffffff; color: #000000; }
+  #camImg { display: block; width: 100%; max-width: 960px; background: #000000; border-bottom: 1px solid #000000; margin-top: 6px; image-rendering: auto; }
   .box, details { border-left: 1px solid #000000; border-bottom: 1px solid #000000; padding: 8px 12px; margin-bottom: 12px; }
   summary { cursor: pointer; list-style: none; display: flex; justify-content: space-between; align-items: center; user-select: none; }
   summary::-webkit-details-marker { display: none; }
@@ -276,8 +280,21 @@ INDEX_HTML = """<!doctype html>
   <div class="box" id="st">connecting...</div>
 
   <details id="camSec">
-    <summary><span>camera</span></summary>
-    <div id="camBody">no camera stream configured yet</div>
+    <summary><span id="camTitle">camera</span></summary>
+    <div class="bar">
+      <select id="camMode" onchange="setCamMode(this.value)">
+        <option value="auto">mode: auto (adaptive)</option>
+        <option value="6">T6: 1280x720 raw</option>
+        <option value="5">T5: 960x540 q65</option>
+        <option value="4">T4: 640x360 q55</option>
+        <option value="3">T3: 480x270 q42</option>
+        <option value="2">T2: 320x180 q30</option>
+        <option value="1">T1: 240x135 q22</option>
+        <option value="0">T0: 160x90 gray q15</option>
+      </select>
+      <span id="camStats">open dropdown to start adaptive stream</span>
+    </div>
+    <img id="camImg" alt="camera stream" style="display:none">
   </details>
 
   <details open id="ctrlSec">
@@ -320,7 +337,85 @@ const logEl = document.getElementById("log");
 const ptbl = document.getElementById("ptbl");
 const pcount = document.getElementById("pcount");
 const qEl = document.getElementById("q");
+const camSec = document.getElementById("camSec");
+const camTitle = document.getElementById("camTitle");
+const camStats = document.getElementById("camStats");
+const camImg = document.getElementById("camImg");
 let allParams = {};
+let camActive = false;
+let camLastBytes = 0;
+let camLastRxMs = 0;
+let camObjUrl = null;
+let camFpsEma = 0;
+let camPrevTs = 0;
+
+async function setCamMode(mode) {
+  await fetch("/camera/mode?mode=" + encodeURIComponent(mode), { method: "POST" });
+}
+
+async function camLoop() {
+  if (!camActive) return;
+  const t0 = performance.now();
+  try {
+    const qs = camLastBytes > 0 && camLastRxMs > 0
+      ? `?last_bytes=${camLastBytes}&rx_ms=${camLastRxMs.toFixed(1)}&_=${Date.now()}`
+      : `?_=${Date.now()}`;
+    const r = await fetch("/camera/frame" + qs, { cache: "no-store" });
+    if (!r.ok) {
+      const err = await r.text();
+      camStats.textContent = "camera unavailable: " + err.slice(0, 120);
+      setTimeout(camLoop, 1000);
+      return;
+    }
+    const blob = await r.blob();
+    const t1 = performance.now();
+    const rxMs = Math.max(1, t1 - t0);
+    camLastBytes = blob.size;
+    camLastRxMs = rxMs;
+
+    if (camObjUrl) URL.revokeObjectURL(camObjUrl);
+    camObjUrl = URL.createObjectURL(blob);
+    camImg.src = camObjUrl;
+    camImg.style.display = "block";
+
+    const now = performance.now();
+    if (camPrevTs > 0) {
+      const instFps = 1000 / Math.max(1, now - camPrevTs);
+      camFpsEma = camFpsEma ? (0.75 * camFpsEma + 0.25 * instFps) : instFps;
+    }
+    camPrevTs = now;
+
+    const tier = r.headers.get("X-Cam-Tier") || "-";
+    const tname = r.headers.get("X-Cam-Tier-Name") || "";
+    const res = r.headers.get("X-Cam-Res") || "-";
+    const q = r.headers.get("X-Cam-Q") || "-";
+    const targetFps = parseFloat(r.headers.get("X-Cam-Fps") || "15");
+    const encMs = r.headers.get("X-Cam-Encode-Ms") || "-";
+    const bwKbps = r.headers.get("X-Cam-Bw-Kbps") || "-";
+    const rawBytes = parseInt(r.headers.get("X-Cam-Raw-Bytes") || "0", 10);
+    const ratio = rawBytes > 0 ? (rawBytes / Math.max(1, blob.size)).toFixed(1) + "x" : "-";
+
+    camTitle.textContent = `camera (T${tier} ${tname} | ${res} | ${camFpsEma.toFixed(1)} fps | ${bwKbps} kbps)`;
+    camStats.textContent = `T${tier} ${tname} | ${res} q${q} | ${(blob.size/1024).toFixed(1)} KB (${ratio}) | ${camFpsEma.toFixed(1)} fps | bw: ${bwKbps} kbps | pi enc: ${encMs} ms`;
+
+    const minFrameMs = 1000 / Math.max(1, targetFps);
+    const waitMs = Math.max(0, minFrameMs - rxMs);
+    if (camActive) setTimeout(camLoop, waitMs);
+  } catch (e) {
+    camStats.textContent = "stream paused / reconnecting...";
+    if (camActive) setTimeout(camLoop, 800);
+  }
+}
+
+camSec.addEventListener("toggle", () => {
+  camActive = camSec.open;
+  if (camActive) {
+    camPrevTs = 0;
+    camLoop();
+  } else {
+    camTitle.textContent = "camera";
+  }
+});
 
 function pickApj() { apjIn.value = ""; apjIn.click(); }
 function uploadApj(file) {
@@ -433,6 +528,30 @@ class Handler(BaseHTTPRequestHandler):
             with FC.lock:
                 self._json(200, dict(FC.params))
             return
+        if p == "/camera/frame":
+            qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            last_bytes = int(qs["last_bytes"][0]) if "last_bytes" in qs else None
+            rx_ms = float(qs["rx_ms"][0]) if "rx_ms" in qs else None
+            data, meta = CAM.get_adapted_frame(last_bytes=last_bytes, rx_ms=rx_ms)
+            if data is None:
+                self._json(503, {"ok": False, **meta})
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "image/jpeg")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("X-Cam-Tier", str(meta["tier"]))
+            self.send_header("X-Cam-Tier-Name", str(meta["tier_name"]))
+            self.send_header("X-Cam-Res", str(meta["res"]))
+            self.send_header("X-Cam-Q", str(meta["quality"]))
+            self.send_header("X-Cam-Fps", str(meta["target_fps"]))
+            self.send_header("X-Cam-Encode-Ms", str(meta["encode_ms"]))
+            self.send_header("X-Cam-Bw-Kbps", str(meta["bw_kbps"]))
+            self.send_header("X-Cam-Raw-Bytes", str(meta["raw_bytes"]))
+            self.send_header("X-Cam-Mode", str(meta["mode"]))
+            self.end_headers()
+            self.wfile.write(data)
+            return
         if p == "/params.param":
             with FC.lock:
                 lines = [f"{k},{v}" for k, v in sorted(FC.params.items())]
@@ -463,6 +582,12 @@ class Handler(BaseHTTPRequestHandler):
         if p == "/mock/stop":
             ok, code, msg = FC.stop_mock()
             self._json(code, {"ok": ok, "message": msg})
+            return
+        if p == "/camera/mode":
+            qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            mode = qs.get("mode", ["auto"])[0]
+            CAM.set_mode(mode)
+            self._json(200, {"ok": True, "camera": CAM.status()})
             return
         if p != "/flash":
             self.send_error(404, "Not found")

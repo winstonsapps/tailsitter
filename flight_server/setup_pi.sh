@@ -17,7 +17,7 @@ REPO_DIR="$(git -C "$SCRIPT_DIR" rev-parse --show-toplevel 2>/dev/null || echo /
 if [ "${SKIP_APT:-0}" != "1" ]; then
   echo "=== 1. Installing dependencies ==="
   apt-get update -qq
-  apt-get install -y -qq python3-serial python3-pip git meson ninja-build pkg-config gcc g++ systemd libsystemd-dev curl
+  apt-get install -y -qq python3-serial python3-pip python3-pil ffmpeg git meson ninja-build pkg-config gcc g++ systemd libsystemd-dev curl
   pip3 install --break-system-packages -q pymavlink
 
   echo "=== 2. Installing Tailscale (if missing) ==="
@@ -34,19 +34,26 @@ if [ "${SKIP_APT:-0}" != "1" ]; then
   fi
 fi
 
+# Ensure camera adaptive-compression deps (ffmpeg + Pillow) are present even on fast updates
+if ! command -v ffmpeg >/dev/null 2>&1 || ! python3 -c "import PIL" 2>/dev/null; then
+  echo "=== Installing ffmpeg & python3-pil for adaptive camera ==="
+  apt-get update -qq
+  apt-get install -y -qq ffmpeg python3-pil
+fi
+
 mkdir -p /etc/mavlink-router /opt/fc-flash-server /var/lib/fc-flash-server/uploads
 cp "$SCRIPT_DIR/mavlink-router.conf" /etc/mavlink-router/main.conf
 
 echo "=== 4. Installing fc-flash-server (:8085), lte-watchdog & self-updater ==="
-cp "$SCRIPT_DIR/apj_uploader.py" "$SCRIPT_DIR/fc_flash_server.py" "$SCRIPT_DIR/mock_fc.py" /opt/fc-flash-server/
-chmod +x /opt/fc-flash-server/apj_uploader.py /opt/fc-flash-server/fc_flash_server.py /opt/fc-flash-server/mock_fc.py
+cp "$SCRIPT_DIR/apj_uploader.py" "$SCRIPT_DIR/fc_flash_server.py" "$SCRIPT_DIR/mock_fc.py" "$SCRIPT_DIR/camera_adaptive.py" /opt/fc-flash-server/
+chmod +x /opt/fc-flash-server/apj_uploader.py /opt/fc-flash-server/fc_flash_server.py /opt/fc-flash-server/mock_fc.py /opt/fc-flash-server/camera_adaptive.py
 cp "$SCRIPT_DIR/lte-watchdog.sh" /usr/local/bin/lte-watchdog.sh
 cp "$SCRIPT_DIR/update_pi.sh" /usr/local/bin/update-tailsitter-pi.sh
 cp "$SCRIPT_DIR/start-mavlink-router.sh" /usr/local/bin/start-mavlink-router.sh
 chmod +x /usr/local/bin/lte-watchdog.sh /usr/local/bin/update-tailsitter-pi.sh /usr/local/bin/start-mavlink-router.sh
 printf "REPO_DIR=%s\n" "$REPO_DIR" > /etc/default/tailsitter-pi
 chown -R "$PI_USER:$PI_USER" /opt/fc-flash-server /var/lib/fc-flash-server
-usermod -aG dialout "$PI_USER"
+usermod -aG dialout,video "$PI_USER"
 
 # Allow fc-flash-server to stop/start mavlink-router and trigger the self-updater ONLY
 cat > /etc/sudoers.d/fc-flash-server <<EOF
@@ -84,6 +91,7 @@ After=network-online.target mavlink-router.service
 Type=simple
 User=$PI_USER
 Group=dialout
+SupplementaryGroups=video
 Environment=FLASH_PORT=8085
 Environment=MAV_UDP=udpin:127.0.0.1:14551
 Environment=REPO_DIR=$REPO_DIR
