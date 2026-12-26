@@ -254,6 +254,7 @@ INDEX_HTML = """<!doctype html>
   * { box-sizing: border-box; font-weight: 400; border-radius: 0; }
   body { margin: 0; padding: 16px; background: #ffffff; color: #000000; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.85rem; }
   .wrap { max-width: 1080px; margin: 0 auto; }
+  .top-bar { display: flex; gap: 12px; padding: 0 0 12px; border-bottom: 1px solid #000000; margin-bottom: 12px; flex-wrap: wrap; align-items: center; }
   .bar { display: flex; gap: 12px; padding: 8px 0 4px; flex-wrap: wrap; align-items: center; }
   a, button, select, input[type=text] { background: #ffffff; color: #000000; border: none; border-top: 1px solid #000000; border-bottom: 1px solid #000000; padding: 4px 10px; font: inherit; text-decoration: none; cursor: pointer; }
   input[type=text] { cursor: text; min-width: 220px; }
@@ -277,6 +278,16 @@ INDEX_HTML = """<!doctype html>
 </head>
 <body>
 <div class="wrap">
+  <div class="top-bar">
+    <button type="button" id="flashBtn" onclick="pickApj()">upload &amp; flash .apj</button>
+    <input type="file" id="apjIn" accept=".apj" onchange="uploadApj(this.files[0])">
+    <button type="button" id="updBtn" onclick="runUpdate()">git pull &amp; update pi</button>
+    <button type="button" id="mockBtn" onclick="toggleMock()">start mock fc</button>
+    <button type="button" onclick="refreshParams()">reload params</button>
+    <a href="/params.param">download .param</a>
+    <span id="msg"></span>
+  </div>
+
   <div class="box" id="st">connecting...</div>
 
   <details id="camSec">
@@ -301,23 +312,10 @@ INDEX_HTML = """<!doctype html>
         <option value="5">fps: 5</option>
         <option value="2">fps: 2</option>
       </select>
-      <button type="button" id="photoBtn" onclick="takePhoto()">take photo (1080p)</button>
+      <button type="button" id="photoBtn" onclick="takePhoto()">take photo</button>
       <span id="camStats">open dropdown to start h.264 stream</span>
     </div>
     <video id="camVid" autoplay muted playsinline style="display:none"></video>
-  </details>
-
-  <details open id="ctrlSec">
-    <summary><span>controls</span></summary>
-    <div class="bar">
-      <button type="button" id="flashBtn" onclick="pickApj()">upload &amp; flash .apj</button>
-      <input type="file" id="apjIn" accept=".apj" onchange="uploadApj(this.files[0])">
-      <button type="button" id="updBtn" onclick="runUpdate()">git pull &amp; update pi</button>
-      <button type="button" id="mockBtn" onclick="toggleMock()">start mock fc</button>
-      <button type="button" onclick="refreshParams()">reload params</button>
-      <a href="/params.param">download .param</a>
-      <span id="msg"></span>
-    </div>
   </details>
 
   <details id="logSec">
@@ -640,7 +638,7 @@ async function pollStatus() {
     mockBtn.textContent = mockRunning ? "stop mock fc" : "start mock fc";
     mockBtn.disabled = !!d.usb_fc && !mockRunning;
     if (!camSec.open && d.camera) {
-      camTitle.textContent = d.camera.present ? "camera (ready)" : "camera (offline)";
+      camTitle.textContent = d.camera.present ? `camera (${d.camera.source} ready)` : "camera (offline)";
     }
     const v = d.voltage != null ? d.voltage.toFixed(2) + " V" : "-";
     st.innerHTML = `<div class="row"><span>fc: ${d.connected ? "connected" : "offline"}</span><span>mode: ${d.mode}</span><span>${d.armed ? "ARMED" : "disarmed"}</span><span>batt: ${v}</span><span>alt: ${d.alt_rel} m</span><span>gs: ${d.groundspeed} m/s</span><span>rev: ${d.git_rev}</span><span>guard: ${d.flash_guard}</span></div>`;
