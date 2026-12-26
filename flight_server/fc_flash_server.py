@@ -248,18 +248,23 @@ INDEX_HTML = """<!doctype html>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>fc / params &amp; flash</title>
 <style>
-  * { box-sizing: border-box; font-weight: 400; }
+  * { box-sizing: border-box; font-weight: 400; border-radius: 0; }
   body { margin: 0; padding: 16px; background: #ffffff; color: #000000; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.85rem; }
   .wrap { max-width: 1080px; margin: 0 auto; }
-  .bar { display: flex; gap: 12px; padding: 0 0 12px; border-bottom: 1px solid #000000; margin-bottom: 14px; flex-wrap: wrap; align-items: center; }
+  .bar { display: flex; gap: 12px; padding: 8px 0 4px; flex-wrap: wrap; align-items: center; }
   a, button, input[type=text] { background: #ffffff; color: #000000; border: none; border-top: 1px solid #000000; border-bottom: 1px solid #000000; padding: 4px 10px; font: inherit; text-decoration: none; cursor: pointer; }
   input[type=text] { cursor: text; min-width: 220px; }
   a:hover, button:hover { background: #000000; color: #ffffff; }
   button:disabled { opacity: 0.35; cursor: not-allowed; }
   button:disabled:hover { background: #ffffff; color: #000000; }
-  .box { border-left: 1px solid #000000; border-bottom: 1px solid #000000; padding: 10px 12px; margin-bottom: 14px; }
+  .box, details { border-left: 1px solid #000000; border-bottom: 1px solid #000000; padding: 8px 12px; margin-bottom: 12px; }
+  summary { cursor: pointer; list-style: none; display: flex; justify-content: space-between; align-items: center; user-select: none; }
+  summary::-webkit-details-marker { display: none; }
+  summary::after { content: "+"; }
+  details[open] > summary::after { content: "-"; }
+  details[open] > summary { padding-bottom: 8px; border-bottom: 1px solid #000000; margin-bottom: 8px; }
   .row { display: flex; gap: 20px; flex-wrap: wrap; }
-  pre { margin: 8px 0 0; white-space: pre-wrap; max-height: 220px; overflow-y: auto; }
+  pre { margin: 4px 0 0; white-space: pre-wrap; max-height: 260px; overflow-y: auto; }
   table { width: 100%; border-collapse: collapse; margin-top: 8px; }
   td { padding: 4px 6px; border-top: 1px solid #000000; }
   td.v { text-align: right; }
@@ -268,22 +273,38 @@ INDEX_HTML = """<!doctype html>
 </head>
 <body>
 <div class="wrap">
-  <div class="bar">
-    <button type="button" id="flashBtn" onclick="pickApj()">upload &amp; flash .apj</button>
-    <input type="file" id="apjIn" accept=".apj" onchange="uploadApj(this.files[0])">
-    <button type="button" id="updBtn" onclick="runUpdate()">git pull &amp; update pi</button>
-    <button type="button" id="mockBtn" onclick="toggleMock()">start mock fc</button>
-    <button type="button" onclick="refreshParams()">reload params</button>
-    <a href="/params.param">download .param</a>
-    <input type="text" id="q" placeholder="filter params (e.g. Q_TAILSIT)" oninput="renderParams()">
-    <span id="msg"></span>
-  </div>
   <div class="box" id="st">connecting...</div>
-  <div class="box" id="logBox" style="display:none"><pre id="log"></pre></div>
-  <div class="box">
-    <div id="pcount">params: 0</div>
+
+  <details id="camSec">
+    <summary><span>camera</span></summary>
+    <div id="camBody">no camera stream configured yet</div>
+  </details>
+
+  <details open id="ctrlSec">
+    <summary><span>controls</span></summary>
+    <div class="bar">
+      <button type="button" id="flashBtn" onclick="pickApj()">upload &amp; flash .apj</button>
+      <input type="file" id="apjIn" accept=".apj" onchange="uploadApj(this.files[0])">
+      <button type="button" id="updBtn" onclick="runUpdate()">git pull &amp; update pi</button>
+      <button type="button" id="mockBtn" onclick="toggleMock()">start mock fc</button>
+      <button type="button" onclick="refreshParams()">reload params</button>
+      <a href="/params.param">download .param</a>
+      <span id="msg"></span>
+    </div>
+  </details>
+
+  <details id="logSec">
+    <summary><span id="logTitle">logs</span></summary>
+    <pre id="log">no logs yet</pre>
+  </details>
+
+  <details id="paramSec">
+    <summary><span id="pcount">params: 0</span></summary>
+    <div class="bar">
+      <input type="text" id="q" placeholder="filter params (e.g. Q_TAILSIT)" oninput="renderParams()">
+    </div>
     <table><tbody id="ptbl"></tbody></table>
-  </div>
+  </details>
 </div>
 <script>
 const flashBtn = document.getElementById("flashBtn");
@@ -293,7 +314,8 @@ let mockRunning = false;
 const apjIn = document.getElementById("apjIn");
 const msg = document.getElementById("msg");
 const st = document.getElementById("st");
-const logBox = document.getElementById("logBox");
+const logSec = document.getElementById("logSec");
+const logTitle = document.getElementById("logTitle");
 const logEl = document.getElementById("log");
 const ptbl = document.getElementById("ptbl");
 const pcount = document.getElementById("pcount");
@@ -368,7 +390,7 @@ async function pollStatus() {
       .concat(d.flash_log || [])
       .concat(d.update_log ? ["--- update.log ---", d.update_log] : []);
     if (combined.length) {
-      logBox.style.display = "block";
+      logTitle.textContent = `logs (${combined.length})`;
       logEl.textContent = combined.join("\\n");
       logEl.scrollTop = logEl.scrollHeight;
     }
