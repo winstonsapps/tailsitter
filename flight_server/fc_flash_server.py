@@ -282,15 +282,26 @@ INDEX_HTML = """<!doctype html>
   <details id="camSec">
     <summary><span id="camTitle">camera (h.264)</span></summary>
     <div class="bar">
-      <select id="camMode" onchange="setCamMode(this.value)">
-        <option value="auto">mode: auto (adaptive h.264)</option>
-        <option value="5">T5: 1280x720 @ 1200k</option>
-        <option value="4">T4: 854x480 @ 700k</option>
-        <option value="3">T3: 640x360 @ 350k</option>
-        <option value="2">T2: 480x270 @ 160k</option>
-        <option value="1">T1: 320x180 @ 80k</option>
-        <option value="0">T0: 240x136 @ 40k</option>
+      <select id="camRes" onchange="applyCamSettings()">
+        <option value="auto">res: auto</option>
+        <option value="1920x1080">res: 1920x1080</option>
+        <option value="1280x720">res: 1280x720</option>
+        <option value="854x480">res: 854x480</option>
+        <option value="640x360">res: 640x360</option>
+        <option value="480x270">res: 480x270</option>
+        <option value="320x180">res: 320x180</option>
+        <option value="240x136">res: 240x136</option>
       </select>
+      <select id="camFps" onchange="applyCamSettings()">
+        <option value="auto">fps: auto</option>
+        <option value="30">fps: 30</option>
+        <option value="20">fps: 20</option>
+        <option value="15">fps: 15</option>
+        <option value="10">fps: 10</option>
+        <option value="5">fps: 5</option>
+        <option value="2">fps: 2</option>
+      </select>
+      <button type="button" id="photoBtn" onclick="takePhoto()">take photo (1080p)</button>
       <span id="camStats">open dropdown to start h.264 stream</span>
     </div>
     <video id="camVid" autoplay muted playsinline style="display:none"></video>
@@ -350,16 +361,49 @@ const CAM_TIERS = [
   { id: 4, name: "4g-700k",   res: "854x480",  fps: 20, kbps: 700,  minLink: 920 },
   { id: 5, name: "hd-1200k",  res: "1280x720", fps: 20, kbps: 1200, minLink: 1550 },
 ];
-let camMode = "auto";
+const camResEl = document.getElementById("camRes");
+const camFpsEl = document.getElementById("camFps");
+const photoBtn = document.getElementById("photoBtn");
 let camTier = 3;
 let camAbort = null;
 let camSession = 0;
 let camTimer = null;
 
-function setCamMode(mode) {
-  camMode = mode;
-  if (mode !== "auto") camTier = parseInt(mode, 10);
+function isCamAuto() {
+  return camResEl.value === "auto" && camFpsEl.value === "auto";
+}
+
+function applyCamSettings() {
   if (camSec.open) startH264Stream(camTier);
+}
+
+async function takePhoto() {
+  const wasOpen = camSec.open;
+  photoBtn.disabled = true;
+  camStats.textContent = "capturing native 1920x1080 JPEG...";
+  if (wasOpen) stopH264Stream();
+  try {
+    const r = await fetch("/camera/photo?_=" + Date.now(), { cache: "no-store" });
+    if (!r.ok) {
+      camStats.textContent = "photo failed (" + r.status + ")";
+    } else {
+      const blob = await r.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "tailsitter-" + new Date().toISOString().replace(/[:.]/g, "-") + ".jpg";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+      camStats.textContent = `saved 1080p photo (${(blob.size / 1024).toFixed(0)} KB)`;
+    }
+  } catch {
+    camStats.textContent = "photo error";
+  } finally {
+    photoBtn.disabled = false;
+    if (wasOpen && camSec.open) setTimeout(() => startH264Stream(camTier), 250);
+  }
 }
 
 function stopH264Stream() {
@@ -385,8 +429,13 @@ async function startH264Stream(tier) {
 
   camTier = Math.max(0, Math.min(CAM_TIERS.length - 1, tier));
   const tinfo = CAM_TIERS[camTier];
-  camStats.textContent = `starting T${tinfo.id} ${tinfo.name} (${tinfo.res} @ ${tinfo.kbps} kbps)...`;
-  camTitle.textContent = `camera (T${tinfo.id} ${tinfo.name} | ${tinfo.res})`;
+  const resVal = camResEl.value;
+  const fpsVal = camFpsEl.value;
+  const showRes = resVal === "auto" ? tinfo.res : resVal;
+  const showFps = fpsVal === "auto" ? tinfo.fps : parseInt(fpsVal, 10);
+  const modeTag = isCamAuto() ? `auto T${tinfo.id}` : "manual";
+  camStats.textContent = `starting ${modeTag} (${showRes} @ ${showFps} fps)...`;
+  camTitle.textContent = `camera (${modeTag} | ${showRes} @ ${showFps} fps)`;
 
   const ms = new MediaSource();
   camVid.src = URL.createObjectURL(ms);
@@ -445,10 +494,10 @@ async function startH264Stream(tier) {
     if (!stalled && rxKbps >= tinfo.kbps * 0.88 && lag < 0.5) highStreak++;
     else highStreak = 0;
 
-    camTitle.textContent = `camera (T${tinfo.id} ${tinfo.name} | ${tinfo.res} | ${rxKbps.toFixed(0)} kbps)`;
-    camStats.textContent = `H.264 T${tinfo.id} ${tinfo.name} | ${tinfo.res} @ ${tinfo.fps} fps | target ${tinfo.kbps}k | rx ${rxKbps.toFixed(0)} kbps | buf ${lag.toFixed(2)}s`;
+    camTitle.textContent = `camera (${modeTag} | ${showRes} @ ${showFps} fps | ${rxKbps.toFixed(0)} kbps)`;
+    camStats.textContent = `H.264 ${modeTag} | ${showRes} @ ${showFps} fps | rx ${rxKbps.toFixed(0)} kbps | buf ${lag.toFixed(2)}s`;
 
-    if (camMode === "auto") {
+    if (isCamAuto()) {
       // Step down immediately on throttling/stalls
       if ((lowStreak >= 2 || stallStreak >= 2) && camTier > 0) {
         let nextTier = camTier - 1;
@@ -467,7 +516,10 @@ async function startH264Stream(tier) {
   const ac = new AbortController();
   camAbort = ac;
   try {
-    const r = await fetch(`/camera/h264?tier=${camTier}&_=${Date.now()}`, {
+    const params = new URLSearchParams({ tier: String(camTier), _: String(Date.now()) });
+    if (resVal !== "auto") params.set("res", resVal);
+    if (fpsVal !== "auto") params.set("fps", fpsVal);
+    const r = await fetch(`/camera/h264?${params.toString()}`, {
       cache: "no-store",
       signal: ac.signal,
     });
@@ -494,7 +546,7 @@ async function startH264Stream(tier) {
 
 camSec.addEventListener("toggle", () => {
   if (camSec.open) {
-    startH264Stream(camMode === "auto" ? camTier : parseInt(camMode, 10));
+    startH264Stream(camTier);
   } else {
     stopH264Stream();
   }
@@ -617,17 +669,31 @@ class Handler(BaseHTTPRequestHandler):
                 return
             qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
             tier = int(qs.get("tier", ["3"])[0])
+            res_ov = qs.get("res", [None])[0]
+            fps_ov = int(qs["fps"][0]) if "fps" in qs else None
             self.send_response(200)
             self.send_header("Content-Type", "video/mp4")
             self.send_header("Cache-Control", "no-store")
             self.send_header("Connection", "close")
             self.end_headers()
             try:
-                for chunk in CAM.stream_fmp4(tier):
+                for chunk in CAM.stream_fmp4(tier, res_override=res_ov, fps_override=fps_ov):
                     self.wfile.write(chunk)
                     self.wfile.flush()
             except (BrokenPipeError, ConnectionResetError, OSError):
                 pass
+            return
+        if p == "/camera/photo":
+            data, err = CAM.capture_photo(1920, 1080)
+            if data is None:
+                self._json(503, {"ok": False, "error": err})
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "image/jpeg")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
             return
         if p == "/params.param":
             with FC.lock:

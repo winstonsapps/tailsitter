@@ -1,16 +1,11 @@
 #!/usr/bin/env python3
 """
-Adaptive-bitrate H.264 fragmented-MP4 (fMP4 / MSE) streamer for Raspberry Pi 4.
+Adaptive-bitrate H.264 fragmented-MP4 (fMP4 / MSE) streamer + 1080p photo capture
+for Raspberry Pi 4 + USB UVC camera (e.g. DJI Osmo Action 5 Pro).
 
-- Captures from /dev/video0 (e.g. DJI Osmo Action 5 Pro in Webcam mode).
-- Encodes low-latency H.264 Constrained Baseline (`avc1.42E01E`) via libx264
-  `ultrafast + zerolatency` (note: h264_v4l2m2m in FFmpeg 7.1 on Debian 13
-  deadlocks on bcm2835-codec, whereas libx264 ultrafast runs real-time up to
-  720p20 with 6-10x better compression than MJPEG).
-- Supports 6 adaptive bitrate tiers from 1280x720 @ 1200 kbps down to
-  240x135 @ 40 kbps (~5 KB/s for extreme LTE drops).
-- Cleanly manages exclusive access to /dev/video0 across tier switches and
-  stops ffmpeg immediately when the viewer disconnects (0% idle CPU).
+- Auto mode: adapts across 6 H.264 tiers (1280x720@1200k down to 240x136@40k).
+- Manual mode: client can override resolution and/or FPS independently.
+- Photo capture: grabs a single native 1920x1080 JPEG frame directly from /dev/video0.
 """
 
 from __future__ import annotations
@@ -38,6 +33,23 @@ H264_TIERS = [
     (5, "hd-1200k",  1280, 720, 20, 1200, 1550),
 ]
 
+ALLOWED_RES = {
+    "1920x1080": (1920, 1080),
+    "1280x720":  (1280, 720),
+    "854x480":   (854, 480),
+    "640x360":   (640, 360),
+    "480x270":   (480, 270),
+    "320x180":   (320, 180),
+    "240x136":   (240, 136),
+}
+
+
+def estimate_kbps(w: int, h: int, fps: int) -> int:
+    # Scales cleanly from ~40k at 240x136@8 up to ~2500k at 1920x1080@30
+    pixels_per_sec = w * h * fps
+    kbps = int(round((pixels_per_sec / (1280 * 720 * 20)) * 1200))
+    return max(40, min(3000, kbps))
+
 
 class AdaptiveCamera:
     def __init__(self, dev: str = VIDEO_DEV):
@@ -46,6 +58,9 @@ class AdaptiveCamera:
         self.proc: subprocess.Popen | None = None
         self.gen: int = 0
         self.active_tier: int = 3
+        self.active_res: str = "640x360"
+        self.active_fps: int = 18
+        self.active_kbps: int = 350
         self.last_error: str = ""
 
     def device_present(self) -> bool:
@@ -84,15 +99,67 @@ class AdaptiveCamera:
             "min_link_kbps": min_link,
         }
 
-    def stream_fmp4(self, tier_idx: int) -> Iterator[bytes]:
+    def capture_photo(self, w: int = 1920, h: int = 1080) -> tuple[bytes | None, str]:
+        if not self.device_present():
+            return None, f"{self.dev} not connected"
+
+        cmd = [
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel", "error",
+            "-f", "v4l2",
+            "-input_format", "mjpeg",
+            "-video_size", f"{w}x{h}",
+            "-framerate", "30",
+            "-i", self.dev,
+            "-frames:v", "1",
+            "-c:v", "copy",
+            "-f", "image2",
+            "pipe:1",
+        ]
+        with self.lock:
+            self.gen += 1
+            self._kill_locked()
+            time.sleep(0.1)
+            try:
+                res = subprocess.run(cmd, capture_output=True, timeout=6)
+                if res.returncode == 0 and res.stdout.startswith(b"\xff\xd8"):
+                    return res.stdout, ""
+                err = (res.stderr or b"").decode("utf-8", "replace").strip() or "no JPEG frame returned"
+                self.last_error = err[:200]
+                return None, self.last_error
+            except Exception as e:
+                self.last_error = str(e)[:200]
+                return None, self.last_error
+
+    def stream_fmp4(
+        self,
+        tier_idx: int = 3,
+        res_override: str | None = None,
+        fps_override: int | None = None,
+    ) -> Iterator[bytes]:
         if not self.device_present():
             with self.lock:
                 self.last_error = f"{self.dev} not connected"
             return
 
         info = self.tier_info(tier_idx)
-        w, h, fps, kbps = info["width"], info["height"], info["fps"], info["kbps"]
-        gop = max(4, fps // 2)  # keyframe every ~0.5 s for low latency & fast switches
+        w, h = info["width"], info["height"]
+        fps = info["fps"]
+        kbps = info["kbps"]
+
+        custom = False
+        if res_override and res_override in ALLOWED_RES:
+            w, h = ALLOWED_RES[res_override]
+            custom = True
+        if fps_override is not None and 1 <= fps_override <= 30:
+            fps = fps_override
+            custom = True
+        if custom:
+            kbps = estimate_kbps(w, h, fps)
+
+        cap_w, cap_h = (1920, 1080) if w > 1280 else (CAPTURE_W, CAPTURE_H)
+        gop = max(2, fps // 2)  # keyframe every ~0.5 s
 
         cmd = [
             "ffmpeg",
@@ -102,7 +169,7 @@ class AdaptiveCamera:
             "-flags", "low_delay",
             "-f", "v4l2",
             "-input_format", "mjpeg",
-            "-video_size", f"{CAPTURE_W}x{CAPTURE_H}",
+            "-video_size", f"{cap_w}x{cap_h}",
             "-framerate", str(CAPTURE_FPS),
             "-i", self.dev,
             "-an",
@@ -112,7 +179,7 @@ class AdaptiveCamera:
             "-preset", "ultrafast",
             "-tune", "zerolatency",
             "-profile:v", "baseline",
-            "-level:v", "3.0",
+            "-level:v", "4.0",
             "-b:v", f"{kbps}k",
             "-maxrate", f"{int(kbps * 1.2)}k",
             "-bufsize", f"{kbps}k",
@@ -129,8 +196,11 @@ class AdaptiveCamera:
             self.gen += 1
             my_gen = self.gen
             self._kill_locked()
-            time.sleep(0.08)  # let v4l2 release /dev/video0 cleanly
+            time.sleep(0.08)
             self.active_tier = info["tier"]
+            self.active_res = f"{w}x{h}"
+            self.active_fps = fps
+            self.active_kbps = kbps
             self.last_error = ""
             try:
                 proc = subprocess.Popen(
@@ -160,16 +230,14 @@ class AdaptiveCamera:
 
     def status(self) -> dict:
         with self.lock:
-            info = self.tier_info(self.active_tier)
             return {
                 "device": self.dev,
                 "present": self.device_present(),
                 "streaming": self.proc is not None and self.proc.poll() is None,
                 "codec": "h264-fmp4",
-                "tier": info["tier"],
-                "tier_name": info["name"],
-                "res": info["res"],
-                "fps": info["fps"],
-                "kbps": info["kbps"],
+                "tier": self.active_tier,
+                "res": self.active_res,
+                "fps": self.active_fps,
+                "kbps": self.active_kbps,
                 "error": self.last_error,
             }
