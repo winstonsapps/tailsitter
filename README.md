@@ -6,6 +6,7 @@
   - `mavlink-router.service` — bridges H743 USB (`/dev/ttyACM0`) ↔ QGroundControl from **any tailnet device** (`0.0.0.0:14550` UDP + `:5760` TCP) + local `:14551`.
   - `fc-flash-server.service` (`:8085`) — minimal 2-color monochrome web UI showing live FC state, searchable ArduPilot parameters + `.param` download, safe `.apj` USB firmware reflashing, and **1-click Pi self-update** (`git pull --ff-only` + `setup_pi.sh`). Both flashing and Pi updates are **strictly blocked whenever armed, moving `>= 1 m/s`, or airborne `>= 2 m`**.
   - `lte-watchdog.service` — pings `1.1.1.1` and checks `tailscale status` every `15 s`, auto-recovering LTE/Tailscale on sustained dropouts.
+  - `mock_fc.py` — indoor test simulator that connects to `mavlink-router` (`tcp:127.0.0.1:5760`), serves `tailsitter_h743.param` live to QGC & `:8085`, and responds to arm/disarm, mode switches, takeoff, and QGC Virtual Joystick (`MANUAL_CONTROL`).
 - **[tile_server/](tile_server/)** — QGroundControl compositing cell-tower tile server (`:8086`):
   - Configured via `tile_server/.env` (`TILES_DIRS` supports one or more colon-separated tile root paths).
   - Composites a disk-cached basemap (`sat`, `osm`, `topo`) with pre-rendered cell-tower PNGs (`LTE`, `NR`, `UMTS`, `GSM`, `CDMA`) and supports overzoom up to `z19`.
