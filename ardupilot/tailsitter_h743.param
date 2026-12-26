@@ -2,78 +2,99 @@
 # ArduPlane 4.5+ QuadPlane Copter-Tailsitter Parameter Baseline
 # Airframe : 3D-printed LW-PLA swept-wing tailsitter (~700g AUW, no control surfaces)
 # FC / AIO : MicoAir H743 V2 45A AIO (AM32), mounted upside-down on Top ceiling @ 45 deg
-# Motors   : 4x Flashhobby 2004 V2 1750Kv + HQprop T5x3
+# Motors   : 4x Flashhobby 2004 V2 1750Kv (12N14P) + HQprop T5x3
 # Battery  : Zeee 50C 3200mAh 3S LiPo (11.1V nom / 12.6V full)
 # GPS      : MicoAir MG-A01 GPS + Compass (mounted on Top center)
 # RC       : RadioMaster RP1 V2 ELRS 2.4GHz (CRSF) + BetaFPV LiteRadio 4 Neo
 # Link     : Pi 4 over USB (/dev/ttyACM0) -> mavlink-router -> Tailscale/LTE -> QGC
+#
+# Strict QGroundControl / Mission Planner format: comments on '#' lines only.
 # ==============================================================================
 
 # --- 1. Board Orientation (upside-down on Top ceiling + 45 deg yaw) ---
 # Verify pitch/roll/yaw direction in QGC HUD before first flight!
-# 13 = Roll180Yaw45 (use 12 = Roll180 if unrotated, 15 = Roll180Yaw315 if rotated -45 deg)
+# 13 = Roll180Yaw45 (use 12 = Roll180 if unrotated, 15 = Roll180Yaw315 if -45 deg)
 AHRS_ORIENTATION,13
 
 # --- 2. QuadPlane Copter-Tailsitter (4-motor, no control surfaces) ---
+# Q_FRAME_CLASS=1 (Quad), Q_FRAME_TYPE=1 (X frame - verify motor order 1..4!)
+# Q_TAILSIT_ENABLE=1 (Copter-tailsitter), Q_TAILSIT_MOTMX=15 (all 4 motors in FW)
 Q_ENABLE,1
-Q_FRAME_CLASS,1         # Quad
-Q_FRAME_TYPE,1          # X frame (verify motor order 1..4 in QGC Motor Test!)
-Q_TAILSIT_ENABLE,1      # Copter-tailsitter (differential thrust for pitch/roll/yaw)
-Q_TAILSIT_MOTMX,15      # Bitmask 1+2+4+8: all 4 motors active in forward flight
-Q_TAILSIT_ANGLE,45      # Forward transition pitch angle (deg)
-Q_TAILSIT_ANG_VT,35     # Back-transition pitch angle (deg)
-Q_TRANSITION_MS,3500    # Smooth 3.5 s transition window
-Q_TAILSIT_VFGAIN,0.4    # Forward-flight differential thrust gain
-Q_TAILSIT_VHGAIN,0.5    # Hover-flight gain
-Q_ASSIST_SPEED,8        # Auto hover-assist if airspeed drops below 8 m/s
-Q_RTL_MODE,1            # RTL transitions to vertical hover and lands (QRTL)
-Q_RTL_ALT,20            # Return altitude 20 m AGL
-Q_LAND_FINAL_ALT,4      # Slow final descent below 4 m
-Q_LAND_SPEED,40         # 0.4 m/s gentle touchdown on motor-holder landing studs
+Q_FRAME_CLASS,1
+Q_FRAME_TYPE,1
+Q_TAILSIT_ENABLE,1
+Q_TAILSIT_MOTMX,15
+# Forward transition at 45 deg, back-transition at 35 deg, 3.5 s window
+Q_TAILSIT_ANGLE,45
+Q_TAILSIT_ANG_VT,35
+Q_TRANSITION_MS,3500
+# Forward-flight & hover differential thrust gains
+Q_TAILSIT_VFGAIN,0.4
+Q_TAILSIT_VHGAIN,0.5
+# Auto hover-assist below 8 m/s, QRTL at 20 m AGL, 0.4 m/s touchdown below 4 m
+Q_ASSIST_SPEED,8
+Q_RTL_MODE,1
+Q_RTL_ALT,20
+Q_LAND_FINAL_ALT,4
+Q_LAND_SPEED,40
 
-# --- 3. Cruise Speed & Flight Envelope (Goal: 10-15 m/s, max range) ---
-AIRSPEED_CRUISE,12      # 12 m/s nominal cruise
-AIRSPEED_MIN,9          # 9 m/s minimum forward speed
-AIRSPEED_MAX,18         # 18 m/s max forward speed
-TRIM_THROTTLE,45        # Initial cruise throttle estimate (%)
-LIM_ROLL_CD,4000        # 40 deg max bank
-LIM_PITCH_MAX,2500      # 25 deg max climb pitch
-LIM_PITCH_MIN,-2000     # -20 deg max dive pitch
-WP_LOITER_RAD,45        # 45 m loiter radius
+# --- 3. Cruise Speed, Airspeed & Flight Envelope (10-15 m/s cruise) ---
+# No pitot airspeed sensor installed -> synthetic airspeed / throttle cruise
+ARSPD_TYPE,0
+ARSPD_USE,0
+AIRSPEED_CRUISE,12
+AIRSPEED_MIN,9
+AIRSPEED_MAX,18
+TRIM_THROTTLE,45
+LIM_ROLL_CD,4000
+LIM_PITCH_MAX,2500
+LIM_PITCH_MIN,-2000
+WP_LOITER_RAD,45
 
 # --- 4. AM32 ESCs (DShot600 + Bidirectional RPM Harmonic Notch) ---
-SERVO1_FUNCTION,33      # Motor 1 (Front-Right in hover)
-SERVO2_FUNCTION,34      # Motor 2 (Rear-Left in hover)
-SERVO3_FUNCTION,35      # Motor 3 (Front-Left in hover)
-SERVO4_FUNCTION,36      # Motor 4 (Rear-Right in hover)
-SERVO_DSHOT_ESC,1       # BLHeli32 / AM32
-SERVO_DSHOT_RATE,2      # 2x loop rate
-Q_M_PWM_TYPE,6          # DShot600
-SERVO_BLH_AUTO,1        # Auto-enable bidirectional DShot telemetry
-SERVO_BLH_POLES,12      # Flashhobby 2004 V2 = 12N14P -> 14 magnet poles (verify!)
-INS_HNTCH_ENABLE,1      # Dynamic RPM notch filter
-INS_HNTCH_MODE,3        # ESC telemetry RPM tracking
-INS_HNTCH_HMNCS,3       # Filter 1st + 2nd harmonic
+# SERVO1..4 = Motors 1..4 (33..36)
+SERVO1_FUNCTION,33
+SERVO2_FUNCTION,34
+SERVO3_FUNCTION,35
+SERVO4_FUNCTION,36
+# 1 = BLHeli32/AM32, 2x DShot rate, Q_M_PWM_TYPE=6 (DShot600)
+SERVO_DSHOT_ESC,1
+SERVO_DSHOT_RATE,2
+Q_M_PWM_TYPE,6
+# Bidirectional DShot RPM telemetry + 14 magnet poles (Flashhobby 2004 V2 12N14P)
+SERVO_BLH_AUTO,1
+SERVO_BLH_POLES,14
+# Dynamic harmonic notch tracking ESC RPM (1st + 2nd harmonic)
+INS_HNTCH_ENABLE,1
+INS_HNTCH_MODE,3
+INS_HNTCH_HMNCS,3
 
 # --- 5. Battery Failsafes (Zeee 50C 3200mAh 3S LiPo) ---
+# Low: 10.8V (3.60V/cell) or 500mAh remaining -> QRTL (2)
+# Crit: 10.2V (3.40V/cell) -> immediate QLAND (1)
 BATT_CAPACITY,3200
-BATT_LOW_VOLT,10.8      # 3.60 V/cell -> trigger QRTL
-BATT_LOW_MAH,500        # Reserve 500 mAh
-BATT_FS_LOW_ACT,2       # 2 = RTL / QRTL
-BATT_CRT_VOLT,10.2      # 3.40 V/cell -> immediate QLAND
-BATT_FS_CRT_ACT,1       # 1 = Land / QLAND
+BATT_LOW_VOLT,10.8
+BATT_LOW_MAH,500
+BATT_FS_LOW_ACT,2
+BATT_CRT_VOLT,10.2
+BATT_FS_CRT_ACT,1
 
 # --- 6. LTE / GCS & RC Failsafes ---
-# Continue AUTO mission if LTE drops; QRTL if in GUIDED/manual!
-FS_GCS_ENABL,3          # 3 = Continue mission in AUTO; RTL otherwise
-FS_LONG_TIMEOUT,20      # 20 s grace window for brief LTE tower handoffs
-FS_SHORT_ACTN,0         # Do not abort on brief RC glitches
-FS_LONG_ACTN,1          # RTL on sustained RC loss (during manual flight)
-SYSID_MYGCS,255         # QGroundControl MAVLink ID
+# FS_GCS_ENABL=3: finish AUTO mission if LTE drops; QRTL if in GUIDED/manual
+# 20 s grace window for brief LTE cell-tower handoffs
+FS_GCS_ENABL,3
+FS_LONG_TIMEOUT,20
+FS_SHORT_ACTN,0
+FS_LONG_ACTN,1
+THR_FAILSAFE,1
+SYSID_MYGCS,255
+# USB (SERIAL0) = MAVLink2 to Raspberry Pi 4 mavlink-router
+SERIAL0_PROTOCOL,2
 
 # --- 7. Radio (ELRS CRSF) & GPS / Compass ---
-# Adjust SERIALx to whichever UART your RP1 V2 RX and MG-A01 GPS are soldered to
-RSSI_TYPE,3             # ReceiverProtocol (CRSF/ELRS LQ + RSSI)
-GPS_TYPE,1              # Auto-detect u-blox (MG-A01)
+# Adjust SERIALx_PROTOCOL to whichever UARTs RP1 V2 (23=RCIN) & MG-A01 (5=GPS) use
+RC_PROTOCOLS,1
+RSSI_TYPE,3
+GPS_TYPE,1
 COMPASS_ENABLE,1
 COMPASS_USE,1
