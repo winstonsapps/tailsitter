@@ -2,26 +2,41 @@
 # Auto-recovers LTE / Tailscale link if a cell-tower dropout leaves the USB modem stuck.
 # Independent of any single ground-station PC IP.
 set -u
-FAILS=0
+NET_FAILS=0
+TS_FAILS=0
 
-check_link() {
-  # Verify both general internet connectivity and Tailscale backend health
-  ping -c 1 -W 3 1.1.1.1 >/dev/null 2>&1 && tailscale status --json 2>/dev/null | grep -q '"BackendState":"Running"'
+has_internet() {
+  ping -c 1 -W 3 1.1.1.1 >/dev/null 2>&1 || ping -c 1 -W 3 8.8.8.8 >/dev/null 2>&1
+}
+
+tailscale_running() {
+  tailscale status --json 2>/dev/null | grep -Eq '"BackendState"[[:space:]]*:[[:space:]]*"Running"'
 }
 
 while true; do
-  if check_link; then
-    FAILS=0
+  if has_internet; then
+    NET_FAILS=0
+    if tailscale_running; then
+      TS_FAILS=0
+    else
+      TS_FAILS=$((TS_FAILS + 1))
+      if [ "$TS_FAILS" -ge 3 ]; then
+        logger -t lte-watchdog "Tailscale not running ($TS_FAILS fails); restarting tailscaled"
+        systemctl restart tailscaled || true
+        TS_FAILS=0
+        sleep 15
+      fi
+    fi
   else
-    FAILS=$((FAILS + 1))
-    if [ "$FAILS" -ge 3 ]; then
-      logger -t lte-watchdog "LTE/Tailscale link down ($FAILS fails); bouncing tailscaled & networking"
-      systemctl restart tailscaled || true
+    NET_FAILS=$((NET_FAILS + 1))
+    if [ "$NET_FAILS" -ge 4 ]; then
+      logger -t lte-watchdog "Internet down ($NET_FAILS fails); bouncing networking & tailscaled"
       if command -v nmcli >/dev/null 2>&1; then
         nmcli networking off && sleep 2 && nmcli networking on || true
       fi
-      FAILS=0
-      sleep 15
+      systemctl restart tailscaled || true
+      NET_FAILS=0
+      sleep 20
     fi
   fi
   sleep 15

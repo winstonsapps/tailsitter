@@ -55,6 +55,13 @@ printf "REPO_DIR=%s\n" "$REPO_DIR" > /etc/default/tailsitter-pi
 chown -R "$PI_USER:$PI_USER" /opt/fc-flash-server /var/lib/fc-flash-server
 usermod -aG dialout,video "$PI_USER"
 
+# Disable Wi-Fi power saving so MAVLink/video never micro-stutter on LAN/Wi-Fi
+mkdir -p /etc/NetworkManager/conf.d
+cat > /etc/NetworkManager/conf.d/99-wifi-no-powersave.conf <<EOF
+[connection]
+wifi.powersave = 2
+EOF
+
 # Allow fc-flash-server to stop/start mavlink-router and trigger the self-updater ONLY
 cat > /etc/sudoers.d/fc-flash-server <<EOF
 $PI_USER ALL=(root) NOPASSWD: /usr/bin/systemctl stop mavlink-router.service, /usr/bin/systemctl start mavlink-router.service, /usr/bin/systemd-run --unit=tailsitter-self-update --collect /usr/local/bin/update-tailsitter-pi.sh
