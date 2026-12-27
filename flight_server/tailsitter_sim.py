@@ -460,6 +460,7 @@ class TailsitterSim:
                 cmd_roll = clamp(self.joy_y * max_bank, -max_bank, max_bank)
                 cmd_vz = self.joy_x * 4.5  # push nose down -> descend
                 self.throttle = clamp(self.joy_z, 0.15, 1.0)
+                self.target_alt_rel = max(0.0, alt_rel_home)
             else:
                 # Hover stick control
                 cmd_yaw_rate = self.joy_r * 1.5
@@ -468,6 +469,7 @@ class TailsitterSim:
                 cmd_vz = -(self.joy_z - 0.5) * 5.0
                 if self.joy_z > 0.52:
                     self.in_air = True
+                self.target_alt_rel = max(0.0, alt_rel_home)
         else:
             # Autonomous mode guidance
             tgt_lat: float | None = None
@@ -808,24 +810,45 @@ def main() -> None:
                         sim.custom_mode = int(msg.param2)
                         sim.status_queue.append(f"Mode -> {MODES.get(sim.custom_mode, sim.custom_mode)}")
 
-                    elif cmd == mavutil.mavlink.MAV_CMD_NAV_TAKEOFF:
+                    elif cmd in (mavutil.mavlink.MAV_CMD_NAV_TAKEOFF, mavutil.mavlink.MAV_CMD_NAV_VTOL_TAKEOFF):
                         sim.armed = True
                         sim.in_air = True
                         sim.custom_mode = 15  # GUIDED
                         sim.guided_lat = sim.lat
                         sim.guided_lon = sim.lon
-                        sim.guided_alt_rel = max(8.0, float(msg.param7 or 20.0))
+                        alt_req = float(msg.param7) if (msg.param7 and not math.isnan(msg.param7) and msg.param7 > 1.0) else 20.0
+                        sim.guided_alt_rel = max(5.0, alt_req)
                         sim.target_alt_rel = sim.guided_alt_rel
                         sim.status_queue.append(f"VTOL Takeoff -> {sim.guided_alt_rel:.0f}m AGL")
 
+                    elif cmd in (mavutil.mavlink.MAV_CMD_NAV_LAND, mavutil.mavlink.MAV_CMD_NAV_VTOL_LAND):
+                        sim.custom_mode = 20  # QLAND
+                        sim.status_queue.append("Mode -> QLAND")
+
+                    elif cmd == mavutil.mavlink.MAV_CMD_NAV_RETURN_TO_LAUNCH:
+                        sim.custom_mode = 21  # QRTL
+                        sim.status_queue.append("Mode -> QRTL")
+
+                    elif cmd == mavutil.mavlink.MAV_CMD_DO_CHANGE_ALTITUDE:
+                        alt_req = float(msg.param1)
+                        if not math.isnan(alt_req):
+                            rel = alt_req - sim.home_amsl if alt_req > 120.0 else alt_req
+                            sim.guided_alt_rel = max(3.0, rel)
+                            sim.target_alt_rel = sim.guided_alt_rel
+                            sim.in_air = True
+                            sim.status_queue.append(f"Target alt -> {sim.target_alt_rel:.0f}m AGL")
+
                     elif cmd == mavutil.mavlink.MAV_CMD_DO_REPOSITION:
-                        if msg.param5 != 0 or msg.param6 != 0:
-                            sim.custom_mode = 15
+                        sim.custom_mode = 15
+                        if msg.param5 and not math.isnan(msg.param5) and msg.param6 and not math.isnan(msg.param6):
                             sim.guided_lat = float(msg.param5)
                             sim.guided_lon = float(msg.param6)
-                            if msg.param7 > 1.0:
-                                sim.guided_alt_rel = max(10.0, float(msg.param7) - sim.home_amsl)
-                            sim.status_queue.append(f"Guided -> ({sim.guided_lat:.5f}, {sim.guided_lon:.5f})")
+                        if msg.param7 and not math.isnan(msg.param7) and msg.param7 > 0.5:
+                            rel = float(msg.param7) - sim.home_amsl if float(msg.param7) > 120.0 else float(msg.param7)
+                            sim.guided_alt_rel = max(3.0, rel)
+                            sim.target_alt_rel = sim.guided_alt_rel
+                            sim.in_air = True
+                        sim.status_queue.append(f"Reposition -> alt {sim.target_alt_rel:.0f}m")
 
                     elif cmd == mavutil.mavlink.MAV_CMD_DO_VTOL_TRANSITION:
                         want_state = int(msg.param1)
@@ -857,19 +880,44 @@ def main() -> None:
                     cmd = msg.command
                     if cmd == mavutil.mavlink.MAV_CMD_DO_REPOSITION:
                         sim.custom_mode = 15
-                        sim.guided_lat = msg.x / 1e7
-                        sim.guided_lon = msg.y / 1e7
-                        if msg.z > 1.0:
-                            sim.guided_alt_rel = max(10.0, float(msg.z) - sim.home_amsl if msg.frame == 0 else float(msg.z))
-                        sim.status_queue.append(f"Guided -> ({sim.guided_lat:.5f}, {sim.guided_lon:.5f})")
+                        if msg.x != 0 or msg.y != 0:
+                            sim.guided_lat = msg.x / 1e7
+                            sim.guided_lon = msg.y / 1e7
+                        if msg.z and not math.isnan(msg.z) and msg.z > 0.5:
+                            is_amsl = msg.frame in (
+                                mavutil.mavlink.MAV_FRAME_GLOBAL,
+                                mavutil.mavlink.MAV_FRAME_GLOBAL_INT,
+                            )
+                            rel = float(msg.z) - sim.home_amsl if is_amsl else float(msg.z)
+                            sim.guided_alt_rel = max(3.0, rel)
+                            sim.target_alt_rel = sim.guided_alt_rel
+                            sim.in_air = True
+                        sim.status_queue.append(f"Guided -> alt {sim.target_alt_rel:.0f}m")
+                    elif cmd in (mavutil.mavlink.MAV_CMD_NAV_TAKEOFF, mavutil.mavlink.MAV_CMD_NAV_VTOL_TAKEOFF):
+                        sim.armed = True
+                        sim.in_air = True
+                        sim.custom_mode = 15
+                        sim.guided_lat = sim.lat
+                        sim.guided_lon = sim.lon
+                        sim.guided_alt_rel = max(5.0, float(msg.z or 20.0))
+                        sim.target_alt_rel = sim.guided_alt_rel
+                        sim.status_queue.append(f"VTOL Takeoff -> {sim.guided_alt_rel:.0f}m AGL")
                     mav.command_ack_send(cmd, mavutil.mavlink.MAV_RESULT_ACCEPTED)
 
                 elif mtype == "SET_POSITION_TARGET_GLOBAL_INT":
                     sim.custom_mode = 15
-                    sim.guided_lat = msg.lat_int / 1e7
-                    sim.guided_lon = msg.lon_int / 1e7
-                    if msg.alt > 1.0:
-                        sim.guided_alt_rel = float(msg.alt)
+                    if msg.lat_int != 0 or msg.lon_int != 0:
+                        sim.guided_lat = msg.lat_int / 1e7
+                        sim.guided_lon = msg.lon_int / 1e7
+                    if msg.alt and not math.isnan(msg.alt) and msg.alt > 0.5:
+                        is_amsl = msg.coordinate_frame in (
+                            mavutil.mavlink.MAV_FRAME_GLOBAL,
+                            mavutil.mavlink.MAV_FRAME_GLOBAL_INT,
+                        )
+                        rel = float(msg.alt) - sim.home_amsl if is_amsl else float(msg.alt)
+                        sim.guided_alt_rel = max(3.0, rel)
+                        sim.target_alt_rel = sim.guided_alt_rel
+                        sim.in_air = True
 
                 elif mtype == "MANUAL_CONTROL":
                     sim.joy_x = clamp(msg.x / 1000.0, -1.0, 1.0)
