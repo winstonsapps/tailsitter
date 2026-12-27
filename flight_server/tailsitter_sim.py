@@ -73,7 +73,7 @@ CORE_DEFAULT_PARAMS: dict[str, float] = {
     "COMPASS_DEV_ID": 131594.0,
     "COMPASS_DEV_ID2": 0.0,
     "COMPASS_DEV_ID3": 0.0,
-    "COMPASS_OFS_X": 0.0,
+    "COMPASS_OFS_X": 1.0,
     "COMPASS_OFS_Y": 0.0,
     "COMPASS_OFS_Z": 0.0,
     "COMPASS_OFS2_X": 0.0,
@@ -83,7 +83,7 @@ CORE_DEFAULT_PARAMS: dict[str, float] = {
     "COMPASS_OFS3_Y": 0.0,
     "COMPASS_OFS3_Z": 0.0,
     "COMPASS_DEC": 0.085,
-    "INS_ACCOFFS_X": 0.0,
+    "INS_ACCOFFS_X": 0.01,
     "INS_ACCOFFS_Y": 0.0,
     "INS_ACCOFFS_Z": 0.0,
     "RC1_MIN": 1000.0, "RC1_MAX": 2000.0, "RC1_TRIM": 1500.0, "RC1_REVERSED": 0.0,
@@ -959,8 +959,9 @@ def main() -> None:
                     mavutil.mavlink.MAV_STATE_ACTIVE if sim.armed else mavutil.mavlink.MAV_STATE_STANDBY,
                 )
                 rem_pct = int(clamp(100.0 * (1.0 - sim.batt_used_mah / max(100.0, sim.batt_cap_mah)), 0.0, 100.0))
+                sensor_bits = 0x1003F | 0x200000  # gyro, accel, mag, baro, gps, AHRS, motors healthy
                 mav.sys_status_send(
-                    0, 0, 0, 180,
+                    sensor_bits, sensor_bits, sensor_bits, 180,
                     int(sim.batt_volt * 1000),
                     int(sim.batt_current_a * 100),
                     rem_pct,
