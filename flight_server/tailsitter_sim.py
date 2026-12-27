@@ -71,11 +71,12 @@ CORE_DEFAULT_PARAMS: dict[str, float] = {
     "FLTMODE5": 10.0,  # AUTO
     "FLTMODE6": 21.0,  # QRTL
     "COMPASS_DEV_ID": 131594.0,
+    "COMPASS_PRIO1_ID": 131594.0,
     "COMPASS_DEV_ID2": 0.0,
     "COMPASS_DEV_ID3": 0.0,
     "COMPASS_OFS_X": 1.0,
-    "COMPASS_OFS_Y": 0.0,
-    "COMPASS_OFS_Z": 0.0,
+    "COMPASS_OFS_Y": 1.0,
+    "COMPASS_OFS_Z": 1.0,
     "COMPASS_OFS2_X": 0.0,
     "COMPASS_OFS2_Y": 0.0,
     "COMPASS_OFS2_Z": 0.0,
@@ -84,8 +85,11 @@ CORE_DEFAULT_PARAMS: dict[str, float] = {
     "COMPASS_OFS3_Z": 0.0,
     "COMPASS_DEC": 0.085,
     "INS_ACCOFFS_X": 0.01,
-    "INS_ACCOFFS_Y": 0.0,
-    "INS_ACCOFFS_Z": 0.0,
+    "INS_ACCOFFS_Y": 0.01,
+    "INS_ACCOFFS_Z": 0.01,
+    "FS_OPTIONS": 0.0,
+    "FS_GCS_TIMEOUT": 20.0,
+    "FS_GCS_ENABLE": 3.0,
     "RC1_MIN": 1000.0, "RC1_MAX": 2000.0, "RC1_TRIM": 1500.0, "RC1_REVERSED": 0.0,
     "RC2_MIN": 1000.0, "RC2_MAX": 2000.0, "RC2_TRIM": 1500.0, "RC2_REVERSED": 0.0,
     "RC3_MIN": 1000.0, "RC3_MAX": 2000.0, "RC3_TRIM": 1000.0, "RC3_REVERSED": 0.0,
@@ -956,20 +960,45 @@ def main() -> None:
                 elif mtype in ("MISSION_ITEM_INT", "MISSION_ITEM"):
                     lat_wp = msg.x / 1e7 if mtype == "MISSION_ITEM_INT" else float(msg.x)
                     lon_wp = msg.y / 1e7 if mtype == "MISSION_ITEM_INT" else float(msg.y)
-                    upload_items.append({
-                        "seq": int(msg.seq),
-                        "command": int(msg.command),
-                        "lat": lat_wp if lat_wp != 0 else sim.home_lat,
-                        "lon": lon_wp if lon_wp != 0 else sim.home_lon,
-                        "alt": max(5.0, float(msg.z)),
-                    })
-                    if len(upload_items) < upload_expected:
-                        mav.mission_request_int_send(upload_src[0], upload_src[1], len(upload_items))
+                    # ArduPilot Guided Go-To / Change-Altitude sends MISSION_ITEM(_INT) with current == 2!
+                    if int(getattr(msg, "current", 0)) == 2:
+                        sim.custom_mode = 15  # GUIDED
+                        if abs(lat_wp) > 0.001 or abs(lon_wp) > 0.001:
+                            sim.guided_lat = lat_wp
+                            sim.guided_lon = lon_wp
+                        elif sim.guided_lat is None:
+                            sim.guided_lat, sim.guided_lon = sim.lat, sim.lon
+                        is_amsl = int(msg.frame) in (
+                            mavutil.mavlink.MAV_FRAME_GLOBAL,
+                            mavutil.mavlink.MAV_FRAME_GLOBAL_INT,
+                        )
+                        alt_val = float(msg.z)
+                        rel_alt = (alt_val - sim.home_amsl) if is_amsl else alt_val
+                        sim.guided_alt_rel = max(3.0, rel_alt)
+                        sim.target_alt_rel = sim.guided_alt_rel
+                        sim.in_air = True
+                        mav.mission_ack_send(
+                            msg.get_srcSystem(), msg.get_srcComponent(),
+                            mavutil.mavlink.MAV_MISSION_ACCEPTED,
+                        )
+                        sim.status_queue.append(
+                            f"Guided -> ({sim.guided_lat:.5f}, {sim.guided_lon:.5f}) alt {sim.target_alt_rel:.0f}m"
+                        )
                     else:
-                        sim.mission = sorted(upload_items, key=lambda w: w["seq"])
-                        sim.mission_idx = 0
-                        mav.mission_ack_send(upload_src[0], upload_src[1], mavutil.mavlink.MAV_MISSION_ACCEPTED)
-                        sim.status_queue.append(f"Mission uploaded ({len(sim.mission)} WPs)")
+                        upload_items.append({
+                            "seq": int(msg.seq),
+                            "command": int(msg.command),
+                            "lat": lat_wp if lat_wp != 0 else sim.home_lat,
+                            "lon": lon_wp if lon_wp != 0 else sim.home_lon,
+                            "alt": max(5.0, float(msg.z)),
+                        })
+                        if len(upload_items) < upload_expected:
+                            mav.mission_request_int_send(upload_src[0], upload_src[1], len(upload_items))
+                        else:
+                            sim.mission = sorted(upload_items, key=lambda w: w["seq"])
+                            sim.mission_idx = 0
+                            mav.mission_ack_send(upload_src[0], upload_src[1], mavutil.mavlink.MAV_MISSION_ACCEPTED)
+                            sim.status_queue.append(f"Mission uploaded ({len(sim.mission)} WPs)")
 
                 elif mtype == "MISSION_CLEAR_ALL":
                     sim.mission = []
