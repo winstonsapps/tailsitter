@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-6-DOF ArduPlane QuadPlane Copter-Tailsitter Flight Simulator (mock_fc.py).
+6-DOF ArduPlane QuadPlane Copter-Tailsitter Flight Simulator (tailsitter_sim.py).
 
 Connects as a MAVLink2 vehicle to mavlink-router (default: tcp:127.0.0.1:5760),
 forwarding full telemetry, missions, parameters, and VTOL state to BOTH:
@@ -489,10 +489,16 @@ class TailsitterSim:
                         else:
                             self.status_queue.append(f"Reached WP -> next WP {self.mission_idx}")
 
+            elif self.custom_mode in (5, 7):  # FBWA / CRUISE: hold current altitude
+                if self.target_alt_rel < 5.0 and alt_rel_home > 5.0:
+                    self.target_alt_rel = alt_rel_home
+                tgt_alt_rel = self.target_alt_rel
+
             elif self.custom_mode == 15:  # GUIDED
                 tgt_lat = self.guided_lat
                 tgt_lon = self.guided_lon
                 tgt_alt_rel = self.guided_alt_rel
+                self.target_alt_rel = self.guided_alt_rel
 
             elif self.custom_mode in (11, 21):  # RTL / QRTL
                 tgt_lat = self.home_lat
@@ -533,11 +539,11 @@ class TailsitterSim:
 
         # Target nose pitch from horizontal:
         #   hover (mix=0): pi/2 - tilt_forward
-        #   transition (0<mix<1): smoothly pitches from 90 deg -> 45 deg -> 5 deg
-        #   cruise (mix=1): level wing ~ +4 deg AoA + climb angle
+        #   transition (0<mix<1): smoothly pitches from 90 deg -> 45 deg -> cruise AoA
+        #   cruise (mix=1): level wing ~ +5.5 deg AoA + climb angle
         climb_angle = math.atan2(-cmd_vz, max(6.0, cruise_spd)) if self.transition_mix > 0.4 else 0.0
         target_nose_hover = math.pi / 2.0 - clamp(cmd_fwd_spd * 0.045, -0.35, 0.35)
-        target_nose_fw = clamp(math.radians(4.5) + climb_angle, math.radians(-18.0), math.radians(24.0))
+        target_nose_fw = clamp(math.radians(5.5) + climb_angle, math.radians(-16.0), math.radians(22.0))
         target_nose = (1.0 - self.transition_mix) * target_nose_hover + self.transition_mix * target_nose_fw
         self.nose_pitch += clamp(target_nose - self.nose_pitch, -1.6 * dt, 1.6 * dt)
 
@@ -557,25 +563,33 @@ class TailsitterSim:
         self.aoa_rad = self.nose_pitch - gamma
         lift_n, drag_n = self._aero_forces(va, self.aoa_rad)
 
+        # Realistic HQprop T5x3 thrust decay with axial airspeed (pitch speed ~22 m/s on 3S)
+        v_axial = max(0.0, (va_n * math.cos(self.yaw) + va_e * math.sin(self.yaw)) * math.cos(self.nose_pitch) - va_d * math.sin(self.nose_pitch))
+        prop_eff = clamp(1.0 - v_axial / 24.0, 0.22, 1.0)
+        t_avail = self.THRUST_MAX_N * prop_eff
+
         # Auto throttle controller:
         #   - In hover: balances weight + vertical climb rate
-        #   - In transition: strong forward+upward thrust (70-85%) to build wing speed quickly
-        #   - In FW cruise: maintains AIRSPEED_CRUISE (12 m/s), using only ~28% throttle!
+        #   - In transition: strong forward+upward thrust to build wing speed quickly
+        #   - In FW cruise: maintains AIRSPEED_CRUISE (12 m/s), ~30-35% throttle (~6.5 A)
         if not (manual_active and self.transition_mix > 0.5):
             if self.transition_mix < 0.25:
-                req_t = (weight + m * (-cmd_vz - (-self.vd)) * 2.2) / max(0.35, math.sin(self.nose_pitch))
-                self.throttle = clamp(req_t / self.THRUST_MAX_N, 0.05, 0.95)
+                req_t = (weight - lift_n * 0.5 + m * (self.vd - cmd_vz) * 2.2) / max(0.35, math.sin(self.nose_pitch))
+                self.throttle = clamp(req_t / max(2.0, t_avail), 0.05, 0.95)
             elif self.transition_mix < 0.95:
-                # Transition boost
-                spd_err = cruise_spd - vh_air
-                self.throttle = clamp(0.55 + spd_err * 0.04, 0.30, 0.92)
+                if want_fw:
+                    spd_err = cruise_spd - vh_air
+                    self.throttle = clamp(0.58 + spd_err * 0.04, 0.25, 0.92)
+                else:
+                    # Back-transition flare: cut throttle slightly as speed bleeds into hover
+                    req_t = (weight + m * (self.vd - cmd_vz) * 1.5) / max(0.5, math.sin(self.nose_pitch))
+                    self.throttle = clamp(req_t / max(2.0, t_avail), 0.10, 0.70)
             else:
-                # Wing-borne cruise throttle
                 spd_err = cruise_spd - va
-                climb_ff = clamp(-cmd_vz * 0.05, -0.15, 0.25)
-                self.throttle = clamp(0.28 + spd_err * 0.045 + climb_ff, 0.12, 0.85)
+                climb_ff = clamp(-cmd_vz * 0.05, -0.12, 0.22)
+                self.throttle = clamp(0.30 + spd_err * 0.06 + climb_ff, 0.10, 0.85)
 
-        thrust_n = self.throttle * self.THRUST_MAX_N
+        thrust_n = self.throttle * t_avail
 
         # Project forces into NED
         cos_h, sin_h = math.cos(self.yaw), math.sin(self.yaw)

@@ -45,8 +45,8 @@ mkdir -p /etc/mavlink-router /opt/fc-flash-server /var/lib/fc-flash-server/uploa
 cp "$SCRIPT_DIR/mavlink-router.conf" /etc/mavlink-router/main.conf
 
 echo "=== 4. Installing fc-flash-server (:8085), lte-watchdog & self-updater ==="
-cp "$SCRIPT_DIR/apj_uploader.py" "$SCRIPT_DIR/fc_flash_server.py" "$SCRIPT_DIR/mock_fc.py" "$SCRIPT_DIR/camera_adaptive.py" /opt/fc-flash-server/
-chmod +x /opt/fc-flash-server/apj_uploader.py /opt/fc-flash-server/fc_flash_server.py /opt/fc-flash-server/mock_fc.py /opt/fc-flash-server/camera_adaptive.py
+cp "$SCRIPT_DIR/apj_uploader.py" "$SCRIPT_DIR/fc_flash_server.py" "$SCRIPT_DIR/tailsitter_sim.py" "$SCRIPT_DIR/camera_adaptive.py" /opt/fc-flash-server/
+chmod +x /opt/fc-flash-server/apj_uploader.py /opt/fc-flash-server/fc_flash_server.py /opt/fc-flash-server/tailsitter_sim.py /opt/fc-flash-server/camera_adaptive.py
 cp "$SCRIPT_DIR/lte-watchdog.sh" /usr/local/bin/lte-watchdog.sh
 cp "$SCRIPT_DIR/update_pi.sh" /usr/local/bin/update-tailsitter-pi.sh
 cp "$SCRIPT_DIR/start-mavlink-router.sh" /usr/local/bin/start-mavlink-router.sh

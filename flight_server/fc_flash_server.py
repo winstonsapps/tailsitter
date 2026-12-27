@@ -53,7 +53,7 @@ class FCState:
         self.flashing = False
         self.flash_log = []
         self.mav = None
-        self.mock_proc = None
+        self.sim_proc = None
         self.req_params_event = threading.Event()
 
     def can_flash(self):
@@ -180,36 +180,36 @@ class FCState:
             return False, 500, err
         return True, 200, "updating & restarting services..."
 
-    def mock_running(self) -> bool:
-        return self.mock_proc is not None and self.mock_proc.poll() is None
+    def sim_running(self) -> bool:
+        return self.sim_proc is not None and self.sim_proc.poll() is None
 
-    def start_mock(self):
+    def start_sim(self):
         if Path("/dev/ttyACM0").exists():
             return False, 409, "BLOCKED: real FC detected on /dev/ttyACM0"
-        if self.mock_running():
-            return True, 200, "mock fc already running"
-        mock_script = Path("/opt/fc-flash-server/mock_fc.py")
-        if not mock_script.is_file():
-            mock_script = REPO_DIR / "flight_server" / "mock_fc.py"
+        if self.sim_running():
+            return True, 200, "flight sim already running"
+        sim_script = Path("/opt/fc-flash-server/tailsitter_sim.py")
+        if not sim_script.is_file():
+            sim_script = REPO_DIR / "flight_server" / "tailsitter_sim.py"
         param_file = REPO_DIR / "ardupilot" / "tailsitter_h743.param"
-        cmd = ["/usr/bin/python3", str(mock_script), "--params", str(param_file)]
-        self.mock_proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        self.log("Started indoor mock_fc.py (tcp:127.0.0.1:5760)")
-        return True, 200, "mock fc started"
+        cmd = ["/usr/bin/python3", str(sim_script), "--params", str(param_file)]
+        self.sim_proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.log("Started tailsitter_sim.py (6-DOF + Copernicus DEM -> tcp:127.0.0.1:5760)")
+        return True, 200, "flight sim started"
 
-    def stop_mock(self):
-        if self.mock_running():
-            self.mock_proc.terminate()
+    def stop_sim(self):
+        if self.sim_running():
+            self.sim_proc.terminate()
             try:
-                self.mock_proc.wait(timeout=3)
+                self.sim_proc.wait(timeout=3)
             except Exception:
-                self.mock_proc.kill()
-        self.mock_proc = None
+                self.sim_proc.kill()
+        self.sim_proc = None
         with self.lock:
             self.connected = False
             self.params.clear()
-        self.log("Stopped mock_fc.py")
-        return True, 200, "mock fc stopped"
+        self.log("Stopped tailsitter_sim.py")
+        return True, 200, "flight sim stopped"
 
     def status_dict(self):
         can, reason = self.can_flash()
@@ -232,7 +232,7 @@ class FCState:
                 "flashing": self.flashing,
                 "can_flash": can,
                 "flash_guard": reason,
-                "mock_running": self.mock_running(),
+                "sim_running": self.sim_running(),
                 "usb_fc": Path("/dev/ttyACM0").exists(),
                 "camera": CAM.status(),
                 "git_rev": current_git_rev(),
@@ -282,7 +282,7 @@ INDEX_HTML = """<!doctype html>
     <button type="button" id="flashBtn" onclick="pickApj()">upload &amp; flash .apj</button>
     <input type="file" id="apjIn" accept=".apj" onchange="uploadApj(this.files[0])">
     <button type="button" id="updBtn" onclick="runUpdate()">git pull &amp; update pi</button>
-    <button type="button" id="mockBtn" onclick="toggleMock()">start mock fc</button>
+    <button type="button" id="simBtn" onclick="toggleSim()">start flight sim</button>
     <button type="button" onclick="refreshParams()">reload params</button>
     <a href="/params.param">download .param</a>
     <span id="msg"></span>
@@ -334,8 +334,8 @@ INDEX_HTML = """<!doctype html>
 <script>
 const flashBtn = document.getElementById("flashBtn");
 const updBtn = document.getElementById("updBtn");
-const mockBtn = document.getElementById("mockBtn");
-let mockRunning = false;
+const simBtn = document.getElementById("simBtn");
+let simRunning = false;
 const apjIn = document.getElementById("apjIn");
 const msg = document.getElementById("msg");
 const st = document.getElementById("st");
@@ -603,8 +603,8 @@ async function runUpdate() {
   } catch { msg.textContent = "restarting..."; }
   setTimeout(pollStatus, 4000);
 }
-async function toggleMock() {
-  const url = mockRunning ? "/mock/stop" : "/mock/start";
+async function toggleSim() {
+  const url = simRunning ? "/sim/stop" : "/sim/start";
   const r = await fetch(url, { method: "POST" });
   const d = await r.json();
   msg.textContent = d.message || "ok";
@@ -634,9 +634,9 @@ async function pollStatus() {
     const d = await r.json();
     flashBtn.disabled = !d.can_flash;
     updBtn.disabled = !d.can_flash;
-    mockRunning = !!d.mock_running;
-    mockBtn.textContent = mockRunning ? "stop mock fc" : "start mock fc";
-    mockBtn.disabled = !!d.usb_fc && !mockRunning;
+    simRunning = !!d.sim_running;
+    simBtn.textContent = simRunning ? "stop flight sim" : "start flight sim";
+    simBtn.disabled = !!d.usb_fc && !simRunning;
     if (!camSec.open && d.camera) {
       camTitle.textContent = d.camera.present ? `camera (${d.camera.source} ready)` : "camera (offline)";
     }
@@ -744,12 +744,12 @@ class Handler(BaseHTTPRequestHandler):
             ok, code, msg = FC.start_update()
             self._json(code, {"ok": ok, "message": msg})
             return
-        if p == "/mock/start":
-            ok, code, msg = FC.start_mock()
+        if p == "/sim/start":
+            ok, code, msg = FC.start_sim()
             self._json(code, {"ok": ok, "message": msg})
             return
-        if p == "/mock/stop":
-            ok, code, msg = FC.stop_mock()
+        if p == "/sim/stop":
+            ok, code, msg = FC.stop_sim()
             self._json(code, {"ok": ok, "message": msg})
             return
         if p == "/camera/stop":
