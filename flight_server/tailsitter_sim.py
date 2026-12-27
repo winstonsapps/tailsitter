@@ -908,6 +908,21 @@ def main() -> None:
                         sim.status_queue.append(f"VTOL Takeoff -> {sim.guided_alt_rel:.0f}m AGL")
                     mav.command_ack_send(cmd, mavutil.mavlink.MAV_RESULT_ACCEPTED)
 
+                elif mtype == "SET_POSITION_TARGET_LOCAL_NED":
+                    # QGC APMFirmwarePlugin::guidedModeChangeAltitude sends LOCAL_OFFSET_NED with z = -delta_alt!
+                    sim.custom_mode = 15  # GUIDED
+                    if sim.guided_lat is None:
+                        sim.guided_lat, sim.guided_lon = sim.lat, sim.lon
+                    cur_rel = sim.alt_amsl - sim.home_amsl
+                    if int(msg.coordinate_frame) == mavutil.mavlink.MAV_FRAME_LOCAL_OFFSET_NED:
+                        new_alt = cur_rel + (-float(msg.z))
+                    else:
+                        new_alt = -float(msg.z)
+                    sim.guided_alt_rel = max(3.0, new_alt)
+                    sim.target_alt_rel = sim.guided_alt_rel
+                    sim.in_air = True
+                    sim.status_queue.append(f"Guided alt -> {sim.target_alt_rel:.1f}m AGL")
+
                 elif mtype == "SET_POSITION_TARGET_GLOBAL_INT":
                     sim.custom_mode = 15
                     if msg.lat_int != 0 or msg.lon_int != 0:
